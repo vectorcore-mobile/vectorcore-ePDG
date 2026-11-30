@@ -400,28 +400,14 @@ const (
 	rrMaxTries   = 3
 )
 
-// notifyData walks a decrypted payload chain and returns the notification data
-// of the first Notify payload of the given type.
+// notifyData returns the notification data of the first Notify payload of
+// the given type in a decrypted payload chain.
 func notifyData(firstType uint8, plain []byte, want uint16) ([]byte, bool) {
-	curType := firstType
-	off := 0
-	for curType != 0 && off+4 <= len(plain) {
-		nextType := plain[off]
-		payloadLen := int(binary.BigEndian.Uint16(plain[off+2 : off+4]))
-		if payloadLen < 4 || off+payloadLen > len(plain) {
-			return nil, false
-		}
-		body := plain[off+4 : off+payloadLen]
-		if message.IkePayloadType(curType) == message.TypeN && len(body) >= 4 {
-			dataOff := 4 + int(body[1])
-			if binary.BigEndian.Uint16(body[2:4]) == want && dataOff <= len(body) {
-				return append([]byte(nil), body[dataOff:]...), true
-			}
-		}
-		off += payloadLen
-		curType = nextType
+	all := notifyDataAll(firstType, plain, want)
+	if len(all) == 0 {
+		return nil, false
 	}
-	return nil, false
+	return all[0], true
 }
 
 // noNatsMatch compares the addresses and ports carried in NO_NATS_ALLOWED
@@ -529,19 +515,34 @@ func (s *Server) handleUpdateSA(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeS
 // address and port the packet came from, or its destination hash does not
 // match ours. ok is false when the request carries neither payload.
 func natOnPath(innerType uint8, plain []byte, spiI, spiR uint64, remote *net.UDPAddr, localIP net.IP, localPort int) (nat, ok bool) {
-	if src, found := notifyData(innerType, plain, message.NAT_DETECTION_SOURCE_IP); found {
-		ok = true
-		if !constEqual(src, natHash(spiI, spiR, remote.IP, uint16(remote.Port))) {
-			nat = true
+	src := notifyDataAll(innerType, plain, message.NAT_DETECTION_SOURCE_IP)
+	dst := notifyDataAll(innerType, plain, message.NAT_DETECTION_DESTINATION_IP)
+	return natFromHashes(src, dst, spiI, spiR, remote, localIP, localPort)
+}
+
+// notifyDataAll returns the notification data of every Notify payload of the
+// given type in a decrypted payload chain, in order.
+func notifyDataAll(firstType uint8, plain []byte, want uint16) [][]byte {
+	var out [][]byte
+	curType := firstType
+	off := 0
+	for curType != 0 && off+4 <= len(plain) {
+		nextType := plain[off]
+		payloadLen := int(binary.BigEndian.Uint16(plain[off+2 : off+4]))
+		if payloadLen < 4 || off+payloadLen > len(plain) {
+			break
 		}
-	}
-	if dst, found := notifyData(innerType, plain, message.NAT_DETECTION_DESTINATION_IP); found {
-		ok = true
-		if !constEqual(dst, natHash(spiI, spiR, localIP, uint16(localPort))) {
-			nat = true
+		body := plain[off+4 : off+payloadLen]
+		if message.IkePayloadType(curType) == message.TypeN && len(body) >= 4 {
+			dataOff := 4 + int(body[1])
+			if binary.BigEndian.Uint16(body[2:4]) == want && dataOff <= len(body) {
+				out = append(out, append([]byte(nil), body[dataOff:]...))
+			}
 		}
+		off += payloadLen
+		curType = nextType
 	}
-	return nat, ok
+	return out
 }
 
 // startRRCheck sends our own INFORMATIONAL request with a fresh COOKIE2 to addr.

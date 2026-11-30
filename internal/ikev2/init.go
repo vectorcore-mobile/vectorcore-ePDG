@@ -156,7 +156,9 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 	// match what we'd compute for the remote address, NAT is present.
 	natDetected := natt // already on 4500 → NAT known from the start
 	if !natDetected {
-		natDetected = detectNAT(notifyPayloads, remote, spiI, spiR)
+		// Compared against the same local address our own
+		// NAT_DETECTION_SOURCE_IP below is computed from.
+		natDetected = detectNAT(notifyPayloads, remote, conn.LocalAddr().(*net.UDPAddr), spiI, spiR)
 	}
 
 	// Derive all IKE SA keying material (RFC 7296 §2.14).
@@ -244,8 +246,6 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 		"remote", remote)
 }
 
-// detectNAT checks the initiator's NAT_DETECTION_SOURCE_IP notify.
-// Returns true if NAT is present between UE and ePDG.
 // findNotifyData returns the NotificationData of the first notify of the
 // given type, or nil if none is present.
 func findNotifyData(notifies []*message.Notification, notifyType uint16) []byte {
@@ -257,22 +257,54 @@ func findNotifyData(notifies []*message.Notification, notifyType uint16) []byte 
 	return nil
 }
 
-func detectNAT(notifies []*message.Notification, remote *net.UDPAddr, spiI, spiR uint64) bool {
+// detectNAT evaluates the initiator's NAT detection notifies in IKE_SA_INIT.
+// It returns true when a NAT is between the UE and the ePDG, on either side.
+func detectNAT(notifies []*message.Notification, remote, local *net.UDPAddr, spiI, spiR uint64) bool {
+	var src, dst [][]byte
 	for _, n := range notifies {
-		if n.NotifyMessageType != message.NAT_DETECTION_SOURCE_IP {
-			continue
-		}
-		expected := natHash(spiI, spiR, remote.IP, uint16(remote.Port))
-		if len(n.NotificationData) != len(expected) {
-			return true
-		}
-		for i := range expected {
-			if n.NotificationData[i] != expected[i] {
-				return true
-			}
+		switch n.NotifyMessageType {
+		case message.NAT_DETECTION_SOURCE_IP:
+			src = append(src, n.NotificationData)
+		case message.NAT_DETECTION_DESTINATION_IP:
+			dst = append(dst, n.NotificationData)
 		}
 	}
-	return false
+	nat, _ := natFromHashes(src, dst, spiI, spiR, remote, local.IP, local.Port)
+	return nat
+}
+
+// natFromHashes applies RFC 7296 §2.23 to the NAT detection hashes a peer sent:
+//   - the UE is behind a NAT when none of its NAT_DETECTION_SOURCE_IP hashes
+//     (a multihomed UE may send several) matches the address and port its
+//     packet arrived from;
+//   - the ePDG is behind a NAT when the NAT_DETECTION_DESTINATION_IP hash does
+//     not match the address and port the UE sent to as the ePDG sees them.
+//
+// localIP and localPort must be the address hashed in our own
+// NAT_DETECTION_SOURCE_IP, so that both ends reach the same verdict. ok is
+// false when neither payload is present.
+func natFromHashes(src, dst [][]byte, spiI, spiR uint64, remote *net.UDPAddr, localIP net.IP, localPort int) (nat, ok bool) {
+	if len(src) > 0 {
+		ok = true
+		want := natHash(spiI, spiR, remote.IP, uint16(remote.Port))
+		matched := false
+		for _, h := range src {
+			if constEqual(h, want) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			nat = true
+		}
+	}
+	if len(dst) > 0 {
+		ok = true
+		if !constEqual(dst[0], natHash(spiI, spiR, localIP, uint16(localPort))) {
+			nat = true
+		}
+	}
+	return nat, ok
 }
 
 // natAddrBytes returns the native byte form of ip: 4 bytes for IPv4, 16 for IPv6.
