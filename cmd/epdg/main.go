@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -123,11 +124,21 @@ func main() {
 		}
 	}()
 
+	// releaseIKE tears down the UE's IKE SA when the PGW has released the PDN
+	// connection. The IKE server is created below; no session can exist
+	// before it is stored.
+	var ikeSrvRef atomic.Pointer[ikev2.Server]
+	releaseIKE := func(sessionID, reason string) bool {
+		if srv := ikeSrvRef.Load(); srv != nil {
+			return srv.ReleaseSessionByNetwork(sessionID, reason)
+		}
+		return false
+	}
 	s2bClient.SetDeleteSessionHandler(func(ctx context.Context, event s2b.DeleteSessionEvent) {
-		handlePGWDelete(ctx, manager, gtpuManager, s2bClient, swmClient, log.Logger, event)
+		handlePGWDelete(ctx, manager, gtpuManager, s2bClient, swmClient, log.Logger, event, releaseIKE)
 	})
 	s2bClient.SetDeleteBearerHandler(func(ctx context.Context, event s2b.DeleteBearerEvent) s2b.DeleteBearerResult {
-		return handlePGWDeleteBearer(ctx, manager, gtpuManager, s2bClient, log.Logger, event)
+		return handlePGWDeleteBearer(ctx, manager, gtpuManager, s2bClient, swmClient, log.Logger, event, releaseIKE)
 	})
 
 	ikeSrv := ikev2.NewServer(&ikev2.Config{
@@ -142,6 +153,7 @@ func main() {
 	ikeSrv.SetSessionManager(manager)
 	ikeSrv.SetS2B(s2bClient)
 	ikeSrv.SetGTPU(gtpuManager)
+	ikeSrvRef.Store(ikeSrv)
 	if err := ikeSrv.ListenAndServe(ctx); err != nil {
 		log.Error("IKEv2 server failed to start", "error", err)
 		os.Exit(1)
@@ -208,7 +220,12 @@ func waitComponent(log *slog.Logger, component string, timeout time.Duration, st
 // PGW-initiated event handlers (s2b callbacks)
 // ────────────────────────────────────────────────────────────────────────────
 
-func handlePGWDelete(ctx context.Context, manager *session.Manager, gtpuManager *gtpu.Manager, s2bClient *s2b.Client, swmClient *swm.Client, log *slog.Logger, event s2b.DeleteSessionEvent) {
+// releaseIKEFunc tears down the UE's IKE SA (IKE Delete to the UE, XFRM) for
+// a PDN connection the PGW has released. It must run before the session's S2B
+// context is cleared. Based on itskimffs/vectorcore-ePDG commit 2ebeabc.
+type releaseIKEFunc func(sessionID, reason string) bool
+
+func handlePGWDelete(ctx context.Context, manager *session.Manager, gtpuManager *gtpu.Manager, s2bClient *s2b.Client, swmClient *swm.Client, log *slog.Logger, event s2b.DeleteSessionEvent, releaseIKE releaseIKEFunc) {
 	sess := manager.FindByLocalControlTEID(event.LocalControlTEID)
 	if sess == nil {
 		log.Info("PGW Delete Session matched no active session", "local_control_teid", event.LocalControlTEID)
@@ -220,6 +237,10 @@ func handlePGWDelete(ctx context.Context, manager *session.Manager, gtpuManager 
 	sess.RUnlock()
 
 	log.Info("PGW Delete Session", "session_id", sess.ID, "imsi", imsi, "is_handover", event.IsHandover)
+	// Tell the UE first: the IKE SA's XFRM selectors come from the session.
+	if releaseIKE != nil {
+		releaseIKE(sess.ID, "pgw_delete_session")
+	}
 	cleanupSession(sess, gtpuManager, s2bClient, log, "pgw_deleted", false)
 	if swmClient != nil && swmSessionID != "" {
 		strCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -359,7 +380,7 @@ func handlePGWCreateBearer(ctx context.Context, manager *session.Manager, gtpuMa
 	return result
 }
 
-func handlePGWDeleteBearer(ctx context.Context, manager *session.Manager, gtpuManager *gtpu.Manager, s2bClient *s2b.Client, log *slog.Logger, event s2b.DeleteBearerEvent) s2b.DeleteBearerResult {
+func handlePGWDeleteBearer(ctx context.Context, manager *session.Manager, gtpuManager *gtpu.Manager, s2bClient *s2b.Client, swmClient *swm.Client, log *slog.Logger, event s2b.DeleteBearerEvent, releaseIKE releaseIKEFunc) s2b.DeleteBearerResult {
 	sess := manager.FindByLocalControlTEID(event.LocalControlTEID)
 	if sess == nil {
 		log.Warn("PGW Delete Bearer matched no session", "local_control_teid", event.LocalControlTEID)
@@ -373,6 +394,7 @@ func handlePGWDeleteBearer(ctx context.Context, manager *session.Manager, gtpuMa
 		defaultEBI = sess.S2B.EBI
 	}
 	imsi := sess.IMSI
+	swmSessionID := sess.SWMSessionID
 	sess.RUnlock()
 
 	// PGW may send Cause=Reactivation Requested (handover) on a dedicated bearer
@@ -392,15 +414,41 @@ func handlePGWDeleteBearer(ctx context.Context, manager *session.Manager, gtpuMa
 			handoverComplete := sess.HandoverComplete
 			sess.RUnlock()
 			log.Info("PGW Delete Bearer default bearer", "session_id", sess.ID, "imsi", imsi, "is_handover", handoverComplete)
+			// The PGW has released the PDN connection, by handover to 3GPP
+			// access or otherwise: release the UE's tunnel now (IKE Delete,
+			// XFRM) while the session still holds the PAA the XFRM policy
+			// selectors are rebuilt from. Previously the handover case cleared
+			// sess.S2B and left the IKE SA up until the UE or DPD removed it;
+			// the later teardown then could not find the PAA and left the
+			// UE's /32 XFRM policies behind, so the next handover back to
+			// Wi-Fi with the same address failed to install its policies.
+			// Based on itskimffs/vectorcore-ePDG commit 2ebeabc, extended to
+			// the handover case.
+			reason := "pgw_delete_default_bearer"
 			if handoverComplete {
-				cleanupSession(sess, gtpuManager, s2bClient, log, "pgw_delete_default_bearer", false)
-				sess.Lock()
-				sess.S2B = nil // prevent fullTeardown from retrying GTP-U and S2b cleanup
-				sess.Unlock()
-				// Session left in manager — fullTeardown sends USER_MOVED STR when UE sends IKE DELETE or DPD fires
-			} else {
-				cleanupSession(sess, gtpuManager, s2bClient, log, "pgw_delete_default_bearer", false)
-				manager.Delete(sess.ID)
+				reason = "pgw_delete_default_bearer_handover"
+			}
+			if releaseIKE != nil {
+				releaseIKE(sess.ID, reason)
+			}
+			cleanupSession(sess, gtpuManager, s2bClient, log, reason, false)
+			manager.Delete(sess.ID)
+			// End the SWm session (USER_MOVED on handover). Not waited for, so
+			// the Delete Bearer Response is not held up by the AAA.
+			if swmClient != nil && swmSessionID != "" {
+				go func(id string, sessID string, handover bool) {
+					strCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					var err error
+					if handover {
+						err = swmClient.TerminateSessionHandover(strCtx, id)
+					} else {
+						err = swmClient.TerminateSession(strCtx, id)
+					}
+					if err != nil {
+						log.Warn("PGW Delete Bearer: SWm STR failed", "err", err, "session_id", sessID)
+					}
+				}(swmSessionID, sess.ID, handoverComplete)
 			}
 			return s2b.DeleteBearerResult{Cause: 16, PGWControlTEID: pgwControlTEID}
 		}
