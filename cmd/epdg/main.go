@@ -86,10 +86,14 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
+	// The signal only ends the main wait; ctx is cancelled after the sessions
+	// are released, because that still needs the IKE sockets and the S2b and
+	// SWm clients (after itskimffs/vectorcore-ePDG commit 3ee959f).
+	stopCh := make(chan struct{})
 	go func() {
 		sig := <-sigCh
 		log.Info("VectorCore ePDG shutdown requested", "signal", sig.String())
-		cancel()
+		close(stopCh)
 	}()
 
 	// Flush stale XFRM state from any previous run before installing new SAs.
@@ -178,10 +182,20 @@ func main() {
 		"s2b_pgw", cfg.GTP.PGWGTPC,
 	)
 
-	<-ctx.Done()
+	<-stopCh
 
 	shutdownTimeout := time.Duration(cfg.Shutdown.TimeoutSeconds) * time.Second
 	log.Info("VectorCore ePDG shutdown", "timeout", shutdownTimeout)
+
+	// Release every session while everything still runs: IKE Delete to the
+	// UE, S2b Delete Session (the PGW releases the PDN connection), SWm STR.
+	// Without it the PGW and the AAA keep the sessions and the UEs keep their
+	// tunnels until their own liveness checks. After itskimffs/vectorcore-ePDG
+	// commit 3ee959f.
+	if cfg.Shutdown.ReleaseSessions {
+		ikeSrv.ReleaseAllSessions(shutdownTimeout)
+	}
+	cancel()
 
 	ikeSrv.Close()
 

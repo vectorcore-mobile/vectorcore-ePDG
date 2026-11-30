@@ -147,6 +147,11 @@ type PCOConfig struct {
 
 type ShutdownConfig struct {
 	TimeoutSeconds int
+	// ReleaseSessions releases every session before the ePDG stops: IKE SA
+	// Delete to the UE, S2b Delete Session, SWm STR. Without it the PGW and
+	// the AAA keep the sessions and the UEs keep their tunnels until they
+	// notice. Default true. After itskimffs/vectorcore-ePDG commit 3ee959f.
+	ReleaseSessions bool
 }
 
 func Load(path string) (*Config, error) {
@@ -335,6 +340,8 @@ func setValue(cfg *Config, section, key, value string) error {
 		switch key {
 		case "timeout_seconds":
 			return setInt(value, &cfg.Shutdown.TimeoutSeconds, section, key)
+		case "release_sessions":
+			return setBool(value, &cfg.Shutdown.ReleaseSessions, section, key)
 		}
 	case "pgw_discovery":
 		switch key {
@@ -393,7 +400,8 @@ func Default() *Config {
 			Enabled: true,
 		},
 		Shutdown: ShutdownConfig{
-			TimeoutSeconds: 5,
+			TimeoutSeconds:  5,
+			ReleaseSessions: true,
 		},
 		API: APIConfig{
 			Enabled:       false,

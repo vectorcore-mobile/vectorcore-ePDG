@@ -316,7 +316,8 @@ unless the corresponding flag is set.
 
 | Key | Default | Description |
 |---|---|---|
-| `timeout_seconds` | `5` | Per-component shutdown timeout in seconds |
+| `timeout_seconds` | `5` | Per-component shutdown timeout in seconds; also the limit for releasing the sessions |
+| `release_sessions` | `true` | Before stopping, release every session: IKE Delete to the UE, S2b Delete Session to the PGW, SWm STR to the AAA. When `false`, the ePDG stops without telling anyone and the PGW, AAA and UEs keep the sessions until they time out |
 
 ### `bpf` — BPF dataplane
 

@@ -31,6 +31,9 @@ func TestLoadExampleConfig(t *testing.T) {
 	if cfg.SWM.WatchdogIntervalSeconds != 30 || cfg.SWM.WatchdogTimeoutSeconds != 10 {
 		t.Fatalf("SWM watchdog = %d/%d", cfg.SWM.WatchdogIntervalSeconds, cfg.SWM.WatchdogTimeoutSeconds)
 	}
+	if !cfg.Shutdown.ReleaseSessions {
+		t.Fatalf("Shutdown.ReleaseSessions = false")
+	}
 	if !cfg.PCO.Enabled || !cfg.PCO.RequestDNSv4 || cfg.PCO.RequestDNSv6 || !cfg.PCO.RequestPCSCFv4 || cfg.PCO.RequestPCSCFv6 || !cfg.PCO.IncludeAPCO || cfg.PCO.StrictDecode {
 		t.Fatalf("PCO config = %+v", cfg.PCO)
 	}
@@ -55,5 +58,19 @@ func TestValidateAcceptsTCPSWMProto(t *testing.T) {
 	cfg.SWM.Proto = "tcp"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate() rejected tcp SWm proto: %v", err)
+	}
+}
+
+// shutdown.release_sessions defaults to true and can be turned off.
+func TestShutdownReleaseSessions(t *testing.T) {
+	if !Default().Shutdown.ReleaseSessions {
+		t.Fatal("Default().Shutdown.ReleaseSessions = false, want true")
+	}
+	cfg := Default()
+	if err := setValue(cfg, "shutdown", "release_sessions", "false"); err != nil {
+		t.Fatalf("setValue: %v", err)
+	}
+	if cfg.Shutdown.ReleaseSessions {
+		t.Fatal("release_sessions: false not applied")
 	}
 }
