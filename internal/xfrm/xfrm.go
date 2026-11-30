@@ -410,24 +410,117 @@ func RemoveChildSAStates(p ChildSAParams) error {
 
 // MigrateChildSA updates the outer tunnel endpoints of an existing CHILD SA without
 // changing SPIs or keys. Used by MOBIKE (RFC 4555) when the UE changes IP address.
-// The old SA is removed best-effort; install of the new SA is authoritative.
+//
+// Make before break: the policies are never removed, only updated in place
+// with the new outer addresses, so no packet to or from the UE is ever
+// matched against a missing policy. A new state that can coexist with the old
+// one (another destination address: the outbound state when the UE's IP
+// changes) is added first and the old one removed only after the policies
+// point at the new one. A state with the same identity (the inbound state,
+// keyed on our address and SPI, or both when only the UE's port changes) is
+// deleted and re-added back to back, a gap of one netlink round trip. If a
+// step fails, what was already changed is put back so the CHILD SA keeps
+// working on the old path.
 func MigrateChildSA(old, new ChildSAParams) error {
+	newLocal, newRemote, err := resolveXFRMIPs(new.LocalIP, new.RemoteIP)
+	if err != nil {
+		return err
+	}
+	oldLocal, oldRemote, err := resolveXFRMIPs(old.LocalIP, old.RemoteIP)
+	if err != nil {
+		// Nothing of the old SA can be addressed; install the new one as is.
+		return InstallChildSA(new)
+	}
+
+	oldIn, oldOut := buildSAs(old, oldLocal, oldRemote)
+	newIn, newOut := buildSAs(new, newLocal, newRemote)
+
 	// The SPIs and keys stay the same, so the sequence numbers must carry over:
 	// an outbound SA restarting at 1 is dropped by the peer's anti-replay window.
-	var inReplay, outReplay *netlink.XfrmReplayState
-	if localIP, remoteIP, err := resolveXFRMIPs(old.LocalIP, old.RemoteIP); err == nil {
-		inbound, outbound := buildSAs(old, localIP, remoteIP)
-		if st, err := netlink.XfrmStateGet(inbound); err == nil && st != nil {
-			inReplay = st.Replay
-		}
-		if st, err := netlink.XfrmStateGet(outbound); err == nil && st != nil && st.Replay != nil {
-			r := *st.Replay
-			r.OSeq += 64 // packets sent between the read and the reinstall
-			outReplay = &r
+	if st, err := netlink.XfrmStateGet(oldIn); err == nil && st != nil && st.Replay != nil {
+		r := *st.Replay
+		newIn.Replay, oldIn.Replay = &r, &r
+	}
+	if st, err := netlink.XfrmStateGet(oldOut); err == nil && st != nil && st.Replay != nil {
+		r := *st.Replay
+		r.OSeq += 64 // packets sent between the read and the switch-over
+		newOut.Replay, oldOut.Replay = &r, &r
+	}
+
+	inSwap, err := swapState(oldIn, newIn)
+	if err != nil {
+		return fmt.Errorf("xfrm: migrate inbound SA (spi=%08x): %w", new.InboundSPI, err)
+	}
+	outSwap, err := swapState(oldOut, newOut)
+	if err != nil {
+		inSwap.undo()
+		return fmt.Errorf("xfrm: migrate outbound SA (spi=%08x): %w", new.OutboundSPI, err)
+	}
+
+	oldPols := policyList(buildPolicies(old, oldLocal, oldRemote))
+	newPols := policyList(buildPolicies(new, newLocal, newRemote))
+	for i, pol := range newPols {
+		if err := netlink.XfrmPolicyUpdate(pol); err != nil {
+			for _, done := range oldPols[:i] {
+				_ = netlink.XfrmPolicyUpdate(done)
+			}
+			outSwap.undo()
+			inSwap.undo()
+			return fmt.Errorf("xfrm: migrate policy (dir=%v): %w", pol.Dir, err)
 		}
 	}
-	_ = RemoveChildSA(old) // best-effort; old SA may already be evicted by kernel
-	return installChildSA(new, inReplay, outReplay)
+	// The policies now point at the new states; only now can old ones that
+	// coexisted with them go.
+	outSwap.finish()
+	inSwap.finish()
+	return nil
+}
+
+func policyList(in, fwd, out *netlink.XfrmPolicy) []*netlink.XfrmPolicy {
+	return []*netlink.XfrmPolicy{in, fwd, out}
+}
+
+// stateSwap is one state being replaced during a migration.
+type stateSwap struct {
+	from, to  *netlink.XfrmState
+	coexisted bool // from is still installed next to to
+}
+
+// swapState installs to in place of from. The kernel identifies a state by
+// destination address, SPI and protocol: when to has another destination the
+// two can coexist, so to is added and from stays until finish. Otherwise from
+// is deleted and to added right after (from is restored if that fails). A from
+// that no longer exists (evicted by the kernel) is not an error.
+func swapState(from, to *netlink.XfrmState) (*stateSwap, error) {
+	sw := &stateSwap{from: from, to: to}
+	if !from.Dst.Equal(to.Dst) || from.Spi != to.Spi {
+		if err := netlink.XfrmStateAdd(to); err != nil {
+			return nil, err
+		}
+		sw.coexisted = true
+		return sw, nil
+	}
+	_ = netlink.XfrmStateDel(from)
+	if err := netlink.XfrmStateAdd(to); err != nil {
+		_ = netlink.XfrmStateAdd(from)
+		return nil, err
+	}
+	return sw, nil
+}
+
+// finish removes the old state once nothing points at it any more.
+func (sw *stateSwap) finish() {
+	if sw.coexisted {
+		_ = netlink.XfrmStateDel(sw.from)
+	}
+}
+
+// undo puts the old state back in place of the new one.
+func (sw *stateSwap) undo() {
+	_ = netlink.XfrmStateDel(sw.to)
+	if !sw.coexisted {
+		_ = netlink.XfrmStateAdd(sw.from)
+	}
 }
 
 // LocalIPFor returns the local IP address that the OS would use to reach remote.
