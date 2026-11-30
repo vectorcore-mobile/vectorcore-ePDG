@@ -267,6 +267,37 @@ func (s *Server) handleAuthRound1(conn *net.UDPConn, remote *net.UDPAddr, sa *ik
 			}
 		}
 	}
+	// Log what the UE asked for in its CFG_REQUEST: the attribute types and
+	// lengths show the PDN type it wants (INTERNAL_IP4_ADDRESS = 1,
+	// INTERNAL_IP6_ADDRESS = 8), and a non-zero requested address is the UE
+	// asking to keep the address it had on 3GPP access (handover, TS 24.302
+	// §8.2.4.1). Based on itskimffs/vectorcore-ePDG commit c5da03b
+	// ("IKE_AUTH: log the UE's configuration payload attributes"); the
+	// requested addresses are logged in addition here.
+	if pl.cp != nil {
+		attrs := make([]string, 0, len(pl.cp.ConfigurationAttribute))
+		var reqIP4, reqIP6 net.IP
+		for _, attr := range pl.cp.ConfigurationAttribute {
+			attrs = append(attrs, fmt.Sprintf("%d/%d", attr.Type, len(attr.Value)))
+			switch {
+			case attr.Type == message.INTERNAL_IP4_ADDRESS && len(attr.Value) == 4:
+				if ip := net.IP(attr.Value); !ip.Equal(net.IPv4zero) {
+					reqIP4 = ip
+				}
+			case attr.Type == message.INTERNAL_IP6_ADDRESS && len(attr.Value) >= 16:
+				if ip := net.IP(attr.Value[:16]); !ip.Equal(net.IPv6zero) {
+					reqIP6 = ip
+				}
+			}
+		}
+		s.log.Info("IKE_AUTH round1: UE configuration payload",
+			"imsi", imsi, "cfg_type", pl.cp.ConfigurationType,
+			"attributes_type_len", attrs,
+			"requested_ip4", reqIP4, "requested_ip6", reqIP6)
+	} else {
+		s.log.Info("IKE_AUTH round1: no configuration payload from UE", "imsi", imsi)
+	}
+
 	if sa.handoverIP != nil {
 		s.log.Info("IKE_AUTH round1: VoLTE→VoWiFi handover detected",
 			"imsi", imsi, "requested_paa", sa.handoverIP)
