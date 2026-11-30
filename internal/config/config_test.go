@@ -31,6 +31,9 @@ func TestLoadExampleConfig(t *testing.T) {
 	if cfg.SWM.WatchdogIntervalSeconds != 30 || cfg.SWM.WatchdogTimeoutSeconds != 10 {
 		t.Fatalf("SWM watchdog = %d/%d", cfg.SWM.WatchdogIntervalSeconds, cfg.SWM.WatchdogTimeoutSeconds)
 	}
+	if cfg.GTP.EchoIntervalSeconds != 60 {
+		t.Fatalf("GTP.EchoIntervalSeconds = %d", cfg.GTP.EchoIntervalSeconds)
+	}
 	if !cfg.Shutdown.ReleaseSessions {
 		t.Fatalf("Shutdown.ReleaseSessions = false")
 	}

@@ -157,6 +157,9 @@ type S2BContext struct {
 	LocalUserTEID    uint32
 	EBI              uint8
 	PGWRecovery      uint8
+	// PGWRecoveryPresent: the Create Session Response had a Recovery IE, so
+	// PGWRecovery is valid (PGW restart detection).
+	PGWRecoveryPresent bool
 }
 
 type DatapathContext struct {

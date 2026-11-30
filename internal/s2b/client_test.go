@@ -599,3 +599,29 @@ func TestCreateSessionPayloadHandoverIndication(t *testing.T) {
 		t.Fatal("Indication IE present on a non-handover Create Session Request")
 	}
 }
+
+// Recovery IE presence and the PGW peer address, for PGW restart detection
+// (after itskimffs/vectorcore-ePDG commit f2d09bf).
+func TestParseRecoveryPresent(t *testing.T) {
+	ies, err := decodeIEs(recoveryIE(42).encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := parseRecoveryPresent(ies); !ok || r != 42 {
+		t.Fatalf("got %d %t, want 42 true", r, ok)
+	}
+	if r, ok := parseRecoveryPresent(nil); ok || r != 0 {
+		t.Fatalf("absent: got %d %t, want 0 false", r, ok)
+	}
+}
+
+func TestPGWPeer(t *testing.T) {
+	static := &net.UDPAddr{IP: net.ParseIP("10.0.0.9"), Port: 2123}
+	c := &Client{peer: static}
+	if p := c.pgwPeer(nil); p != static {
+		t.Fatalf("nil: %v, want the static peer", p)
+	}
+	if p := c.pgwPeer(net.ParseIP("10.0.0.1")); p.String() != "10.0.0.1:2123" {
+		t.Fatalf("ip: %v, want 10.0.0.1:2123", p)
+	}
+}

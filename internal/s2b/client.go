@@ -34,12 +34,16 @@ type CreateSessionResult struct {
 	LocalUserTEID    uint32
 	EBI              uint8
 	PGWRecovery      uint8
-	PGWControlIP     net.IP
-	PGWUserIP        net.IP
-	RequestPCO       *pco.PCO
-	ResponsePCO      *pco.Decoded
-	RequestAPCO      *pco.PCO
-	ResponseAPCO     *pco.Decoded
+	// PGWRecoveryPresent: the Create Session Response carried a Recovery IE,
+	// so PGWRecovery is the PGW's Restart Counter (TS 29.274 §7.2.2: a PGW
+	// only includes it on first contact with a peer).
+	PGWRecoveryPresent bool
+	PGWControlIP       net.IP
+	PGWUserIP          net.IP
+	RequestPCO         *pco.PCO
+	ResponsePCO        *pco.Decoded
+	RequestAPCO        *pco.PCO
+	ResponseAPCO       *pco.Decoded
 }
 
 type DeleteSessionEvent struct {
@@ -406,6 +410,40 @@ func (c *Client) Echo(ctx context.Context) (uint8, error) {
 	return parseRecovery(ies), nil
 }
 
+// EchoTo sends an Echo Request to the PGW at pgwControlIP (the static
+// pgw_gtpc peer when nil) and returns the Restart Counter from the Echo
+// Response (TS 29.274 §7.1.2) and whether the Recovery IE was present. It
+// returns an error when the PGW does not answer within T3/N3. Based on
+// itskimffs/vectorcore-ePDG commit f2d09bf.
+func (c *Client) EchoTo(ctx context.Context, pgwControlIP net.IP) (uint8, bool, error) {
+	resp, err := c.transactionTo(ctx, message{
+		Type:     msgEchoRequest,
+		Sequence: c.seq.next(),
+		Payload:  recoveryIE(0).encode(),
+	}, msgEchoResponse, c.pgwPeer(pgwControlIP))
+	if err != nil {
+		return 0, false, err
+	}
+	ies, err := decodeIEs(resp.Payload)
+	if err != nil {
+		return 0, false, err
+	}
+	r, ok := parseRecoveryPresent(ies)
+	return r, ok, nil
+}
+
+// pgwPeer is the GTPv2-C address for a PGW control-plane IP learned from the
+// Create Session Response F-TEID; the static pgw_gtpc peer when nil or not
+// IPv4.
+func (c *Client) pgwPeer(pgwControlIP net.IP) *net.UDPAddr {
+	if pgwControlIP != nil {
+		if ip4 := pgwControlIP.To4(); ip4 != nil {
+			return &net.UDPAddr{IP: ip4, Port: defaultGTPControlPort}
+		}
+	}
+	return c.peer
+}
+
 // DeleteSession sends a GTPv2-C Delete Session Request to the PGW.
 // pgwControlIP is the PGW GTPv2-C control-plane address learned from the Create Session Response
 // F-TEID IE; when nil, the static pgw_gtpc config address is used.
@@ -506,6 +544,7 @@ func (c *Client) parseCreateSessionResponse(resp message, localControl, localUse
 		PGWRecovery:      parseRecovery(ies),
 		PGWControlIP:     net.ParseIP(c.cfg.GTP.PGWGTPC),
 	}
+	_, result.PGWRecoveryPresent = parseRecoveryPresent(ies)
 	result.RequestPCO, result.RequestAPCO = c.requestPCO()
 	if result.ResponsePCO, err = c.parsePCOIE(ies, iePCO); err != nil {
 		return nil, err

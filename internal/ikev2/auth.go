@@ -609,6 +609,8 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 					LocalUserTEID:    r.LocalUserTEID,
 					EBI:              r.EBI,
 					PGWRecovery:      r.PGWRecovery,
+					// For PGW restart detection (itskimffs/vectorcore-ePDG f2d09bf).
+					PGWRecoveryPresent: r.PGWRecoveryPresent,
 				}
 				_ = sess.Transition(session.StateS2BAccepted)
 				sess.Unlock()

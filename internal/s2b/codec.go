@@ -413,11 +413,19 @@ func parseCause(ies []ie) uint8 {
 }
 
 func parseRecovery(ies []ie) uint8 {
+	r, _ := parseRecoveryPresent(ies)
+	return r
+}
+
+// parseRecoveryPresent returns the Restart Counter of the Recovery IE
+// (TS 29.274 §8.5) and whether the IE was present. After
+// itskimffs/vectorcore-ePDG commit f2d09bf.
+func parseRecoveryPresent(ies []ie) (uint8, bool) {
 	rec, ok := findIE(ies, ieRecovery, 0)
 	if !ok || len(rec.Payload) == 0 {
-		return 0
+		return 0, false
 	}
-	return rec.Payload[0]
+	return rec.Payload[0], true
 }
 
 func parsePAA(ies []ie) net.IP {
