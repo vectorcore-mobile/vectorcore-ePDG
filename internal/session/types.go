@@ -159,6 +159,7 @@ type S2BContext struct {
 	LocalControlTEID uint32
 	LocalUserTEID    uint32
 	EBI              uint8
+	QCI              uint8 // default bearer QCI (after itskimffs/vectorcore-ePDG commit 381f1ee)
 	PGWRecovery      uint8
 	// PGWRecoveryPresent: the Create Session Response had a Recovery IE, so
 	// PGWRecovery is valid (PGW restart detection).

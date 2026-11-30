@@ -33,7 +33,10 @@ type CreateSessionResult struct {
 	LocalControlTEID uint32
 	LocalUserTEID    uint32
 	EBI              uint8
-	PGWRecovery      uint8
+	// QCI of the default bearer: Bearer Level QoS in the response, else the
+	// requested QCI. After itskimffs/vectorcore-ePDG commit 381f1ee.
+	QCI         uint8
+	PGWRecovery uint8
 	// PGWRecoveryPresent: the Create Session Response carried a Recovery IE,
 	// so PGWRecovery is the PGW's Restart Counter (TS 29.274 §7.2.2: a PGW
 	// only includes it on first contact with a peer).
@@ -381,6 +384,7 @@ func (c *Client) CreateSession(ctx context.Context, req CreateSessionRequest) (*
 		"pgw_user_teid", result.PGWUserTEID,
 		"local_user_teid", result.LocalUserTEID,
 		"ebi", result.EBI,
+		"qci", result.QCI,
 		"pgw_recovery", result.PGWRecovery,
 	)
 	c.logPCO("S2b PCO", req.IMSI, req.APN, result.ResponsePCO)
@@ -578,6 +582,15 @@ func (c *Client) parseCreateSessionResponse(resp message, localControl, localUse
 				result.PGWUserIP = ip
 			}
 		}
+		if qos, ok := findIE(children, ieBearerQoS, 0); ok && len(qos.Payload) > 1 {
+			result.QCI = qos.Payload[1]
+		}
+	}
+	// The PGW includes Bearer Level QoS in Bearer Context Created only when it
+	// differs from the one in the request (TS 29.274 Table 7.2.2-2). After
+	// itskimffs/vectorcore-ePDG commit 381f1ee.
+	if result.QCI == 0 {
+		result.QCI = defaultBearerQCI
 	}
 	if result.PGWControlTEID == 0 {
 		return nil, fmt.Errorf("S2b Create Session Response missing PGW control TEID")

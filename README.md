@@ -352,6 +352,7 @@ it to a trusted address if enabled.
 | `enabled` | `false` | Start the admin API listener |
 | `listen_address` | `0.0.0.0` | Bind address |
 | `listen_port` | `8080` | Bind port |
+| `metrics_imsi_label` | `false` | Add an `imsi` label to `epdg_pdn_sessions` and `epdg_bearers` on `GET /metrics` (see `docs/API.md`) |
 
 Example:
 ```yaml

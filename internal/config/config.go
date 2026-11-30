@@ -32,6 +32,10 @@ type APIConfig struct {
 	Enabled       bool
 	ListenAddress string
 	ListenPort    int
+	// MetricsIMSILabel adds an imsi label to the per-session and per-bearer
+	// gauges on /metrics (one time series per subscriber; off by default).
+	// After itskimffs/vectorcore-ePDG commit 381f1ee.
+	MetricsIMSILabel bool
 }
 
 type PGWDiscoveryConfig struct {
@@ -366,6 +370,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			cfg.API.ListenAddress = value
 		case "listen_port":
 			return setInt(value, &cfg.API.ListenPort, section, key)
+		case "metrics_imsi_label":
+			return setBool(value, &cfg.API.MetricsIMSILabel, section, key)
 		}
 	default:
 		return fmt.Errorf("unknown config section %q", section)

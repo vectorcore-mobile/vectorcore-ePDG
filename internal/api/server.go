@@ -70,14 +70,7 @@ func NewServer(cfg config.APIConfig, sessions sessionStore, gtpuMgr gtpuStore, b
 func (s *Server) Start(ctx context.Context) error {
 	s.startedAt = time.Now()
 
-	mux := http.NewServeMux()
-	humaConfig := huma.DefaultConfig("VectorCore ePDG", s.build.Version)
-	humaAPI := humago.New(mux, humaConfig)
-
-	s.registerHealth(humaAPI)
-	s.registerClients(humaAPI)
-	s.registerSessions(humaAPI)
-	s.registerStats(humaAPI)
+	mux := s.newMux()
 
 	addr := fmt.Sprintf("%s:%d", s.cfg.ListenAddress, s.cfg.ListenPort)
 	s.httpSrv = &http.Server{
@@ -97,6 +90,21 @@ func (s *Server) Start(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+// newMux builds the route table: the Huma API under /api/v1 and the
+// Prometheus endpoint at /metrics (after itskimffs/vectorcore-ePDG commit 381f1ee).
+func (s *Server) newMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	humaConfig := huma.DefaultConfig("VectorCore ePDG", s.build.Version)
+	humaAPI := humago.New(mux, humaConfig)
+
+	s.registerHealth(humaAPI)
+	s.registerClients(humaAPI)
+	s.registerSessions(humaAPI)
+	s.registerStats(humaAPI)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	return mux
 }
 
 // Stop gracefully shuts down the HTTP listener.

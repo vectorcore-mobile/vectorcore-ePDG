@@ -630,6 +630,7 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 					LocalControlTEID: r.LocalControlTEID,
 					LocalUserTEID:    r.LocalUserTEID,
 					EBI:              r.EBI,
+					QCI:              r.QCI,
 					PGWRecovery:      r.PGWRecovery,
 					// For PGW restart detection (itskimffs/vectorcore-ePDG f2d09bf).
 					PGWRecoveryPresent: r.PGWRecoveryPresent,
