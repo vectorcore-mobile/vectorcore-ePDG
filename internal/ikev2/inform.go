@@ -79,7 +79,8 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 		return
 	}
 
-	natt := sa.natT
+	// Responses go back on the socket the request came in on.
+	natt := s.isPort4500(conn)
 	sa.lastSeen = time.Now()
 	// Clear any pending DPD probe — the UE is clearly alive.
 	if !sa.dpdSentAt.IsZero() {
@@ -92,6 +93,9 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 		s.log.Warn("INFORMATIONAL: decrypt failed", "err", err, "remote", remote)
 		return
 	}
+	if natt {
+		sa.ikeOn4500 = true
+	}
 
 	// Parse inner payloads looking for DELETE and MOBIKE notifies.
 	var deleteIKE bool
@@ -100,8 +104,7 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 
 	// MOBIKE UPDATE_SA_ADDRESSES: path migration — sends its own response.
 	if hasUpdateSA && sa.mobikeEnabled {
-		noNats, hasNoNats := notifyData(innerType, plain, message.NO_NATS_ALLOWED)
-		s.handleUpdateSA(conn, remote, sa, hdr.MessageID, incomingCookie2, noNats, hasNoNats, natt)
+		s.handleUpdateSA(conn, remote, sa, hdr.MessageID, innerType, plain, incomingCookie2, natt)
 		return
 	}
 
@@ -449,7 +452,7 @@ func sameUDPAddr(a, b *net.UDPAddr) bool {
 // The request is answered right away; the IPsec SAs follow once the return
 // routability check of the announced address has completed (§3.7).
 // Must be called with sa.mu held.
-func (s *Server) handleUpdateSA(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeSA, msgID uint32, incomingCookie2, noNats []byte, hasNoNats bool, natt bool) {
+func (s *Server) handleUpdateSA(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeSA, msgID uint32, innerType uint8, plain, incomingCookie2 []byte, natt bool) {
 	if sa.espProp == nil || sa.localIP == nil {
 		_ = s.sendEncryptedRaw(conn, remote, sa, message.INFORMATIONAL, msgID, 0, nil, natt)
 		return
@@ -473,7 +476,7 @@ func (s *Server) handleUpdateSA(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeS
 
 	// §3.9: the UE forbids NATs on the path; any address or port rewritten on
 	// the way means one is there.
-	if hasNoNats && !noNatsMatch(noNats, remote, sa.localIP, localPort) {
+	if noNats, ok := notifyData(innerType, plain, message.NO_NATS_ALLOWED); ok && !noNatsMatch(noNats, remote, sa.localIP, localPort) {
 		reject(message.UNEXPECTED_NAT_DETECTED, "NO_NATS_ALLOWED and the addresses were rewritten")
 		return
 	}
@@ -481,6 +484,13 @@ func (s *Server) handleUpdateSA(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeS
 	if (sa.remoteAddr.IP.To4() == nil) != (remote.IP.To4() == nil) {
 		reject(message.UNACCEPTABLE_ADDRESSES, "address family change")
 		return
+	}
+
+	// §3.5: NAT detection payloads in the request tell whether ESP on the new
+	// path needs UDP encapsulation; without them it stays as it is.
+	nat := sa.natT
+	if found, ok := natOnPath(innerType, plain, sa.spiI, sa.spiR, remote, sa.localIP, localPort); ok {
+		nat = found
 	}
 
 	// Normal response: NAT detection for the new path, COOKIE2 copied as-is.
@@ -500,9 +510,10 @@ func (s *Server) handleUpdateSA(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeS
 		// request is retransmitted to the latest address; its answer no longer
 		// tells which address works (§3.7), which handleRRResponse accounts for.
 		sa.rrAddr = remote
+		sa.rrNATT = nat
 		sa.rrMultiAddr = true
 		sa.rrTries = 0
-		s.send(conn, remote, sa.rrPacket, sa.natT)
+		s.send(conn, remote, sa.rrPacket, natt)
 		s.log.Info("MOBIKE: address changed during return routability check", "imsi", sa.imsi, "new_addr", remote)
 		return
 	}
@@ -510,12 +521,38 @@ func (s *Server) handleUpdateSA(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeS
 		s.log.Info("MOBIKE: UPDATE_SA_ADDRESSES for the current path", "imsi", sa.imsi, "addr", remote)
 		return
 	}
-	s.startRRCheck(conn, sa, remote)
+	s.startRRCheck(sa, remote, nat)
+}
+
+// natOnPath evaluates the NAT detection payloads of a request (RFC 7296
+// §2.23): a NAT is on the path when the UE's source hash does not match the
+// address and port the packet came from, or its destination hash does not
+// match ours. ok is false when the request carries neither payload.
+func natOnPath(innerType uint8, plain []byte, spiI, spiR uint64, remote *net.UDPAddr, localIP net.IP, localPort int) (nat, ok bool) {
+	if src, found := notifyData(innerType, plain, message.NAT_DETECTION_SOURCE_IP); found {
+		ok = true
+		if !constEqual(src, natHash(spiI, spiR, remote.IP, uint16(remote.Port))) {
+			nat = true
+		}
+	}
+	if dst, found := notifyData(innerType, plain, message.NAT_DETECTION_DESTINATION_IP); found {
+		ok = true
+		if !constEqual(dst, natHash(spiI, spiR, localIP, uint16(localPort))) {
+			nat = true
+		}
+	}
+	return nat, ok
 }
 
 // startRRCheck sends our own INFORMATIONAL request with a fresh COOKIE2 to addr.
+// nat tells whether a NAT is on the path to addr, for the move of the SAs.
 // Must be called with sa.mu held.
-func (s *Server) startRRCheck(conn *net.UDPConn, sa *ikeSA, addr *net.UDPAddr) {
+func (s *Server) startRRCheck(sa *ikeSA, addr *net.UDPAddr, nat bool) {
+	conn, marker := s.ikeConn(sa)
+	if conn == nil {
+		s.log.Error("MOBIKE: no socket for the return routability check", "imsi", sa.imsi, "ike_on_4500", sa.ikeOn4500)
+		return
+	}
 	if sa.reqPacket != nil {
 		// An earlier request of ours is still unanswered, typically a DPD probe
 		// that went to the old path after it died. The UE accepts no new
@@ -530,9 +567,10 @@ func (s *Server) startRRCheck(conn *net.UDPConn, sa *ikeSA, addr *net.UDPAddr) {
 		sa.rrPacket = sa.reqPacket
 		sa.rrTries = 0
 		sa.rrMultiAddr = false
+		sa.rrNATT = nat
 		sa.rrStarted = time.Now()
 		msgID := sa.rrMsgID
-		s.send(conn, addr, sa.rrPacket, sa.natT)
+		s.send(conn, addr, sa.rrPacket, marker)
 		s.log.Info("MOBIKE: earlier request unanswered, resending it to the new address before the return routability check",
 			"imsi", sa.imsi, "new_addr", addr, "msg_id", msgID)
 		time.AfterFunc(rrRetransmit, func() { s.rrTimerFired(sa, msgID) })
@@ -567,9 +605,10 @@ func (s *Server) startRRCheck(conn *net.UDPConn, sa *ikeSA, addr *net.UDPAddr) {
 	sa.rrPacket = pkt
 	sa.rrTries = 0
 	sa.rrMultiAddr = false
+	sa.rrNATT = nat
 	sa.rrStarted = time.Now()
 
-	s.send(conn, addr, pkt, sa.natT)
+	s.send(conn, addr, pkt, marker)
 	s.log.Info("MOBIKE: return routability check started", "imsi", sa.imsi, "new_addr", addr, "msg_id", msgID)
 	time.AfterFunc(rrRetransmit, func() { s.rrTimerFired(sa, msgID) })
 }
@@ -582,6 +621,7 @@ func (sa *ikeSA) clearRR() {
 	sa.rrTries = 0
 	sa.rrMultiAddr = false
 	sa.rrWaitPrev = false
+	sa.rrNATT = false
 }
 
 // rrTimerFired retransmits the COOKIE2 request or gives the move up.
@@ -598,14 +638,11 @@ func (s *Server) rrTimerFired(sa *ikeSA, msgID uint32) {
 		sa.clearRR()
 		return
 	}
-	conn := s.conn500
-	if sa.natT {
-		conn = s.conn4500
-	}
+	conn, marker := s.ikeConn(sa)
 	if conn == nil {
 		return
 	}
-	s.send(conn, sa.rrAddr, sa.rrPacket, sa.natT)
+	s.send(conn, sa.rrAddr, sa.rrPacket, marker)
 	time.AfterFunc(rrRetransmit, func() { s.rrTimerFired(sa, msgID) })
 }
 
@@ -613,25 +650,19 @@ func (s *Server) rrTimerFired(sa *ikeSA, msgID uint32) {
 // to our COOKIE2 request, or to the earlier request resent ahead of it.
 // Must be called with sa.mu held.
 func (s *Server) handleRRResponse(sa *ikeSA, innerType uint8, plain []byte, from *net.UDPAddr) {
-	conn := s.conn500
-	if sa.natT {
-		conn = s.conn4500
-	}
 	if sa.rrWaitPrev {
 		// The earlier request is answered, the window is open: the COOKIE2
 		// request can go out now. Its answer, not this one, proves the address.
-		addr, started := sa.rrAddr, sa.rrStarted
+		addr, nat, started := sa.rrAddr, sa.rrNATT, sa.rrStarted
 		sa.lastSeen = time.Now()
 		sa.clearRR()
 		if sameUDPAddr(sa.remoteAddr, addr) {
 			s.log.Info("MOBIKE: UE is back on the current path, nothing to move", "imsi", sa.imsi, "addr", addr)
 			return
 		}
-		if conn != nil {
-			s.startRRCheck(conn, sa, addr)
-			if sa.rrPending {
-				sa.rrStarted = started
-			}
+		s.startRRCheck(sa, addr, nat)
+		if sa.rrPending {
+			sa.rrStarted = started
 		}
 		return
 	}
@@ -646,7 +677,7 @@ func (s *Server) handleRRResponse(sa *ikeSA, innerType uint8, plain []byte, from
 		return
 	}
 	sa.lastSeen = time.Now()
-	addr, multi, started := sa.rrAddr, sa.rrMultiAddr, sa.rrStarted
+	addr, nat, multi, started := sa.rrAddr, sa.rrNATT, sa.rrMultiAddr, sa.rrStarted
 	sa.clearRR()
 
 	if sameUDPAddr(sa.remoteAddr, addr) {
@@ -656,17 +687,20 @@ func (s *Server) handleRRResponse(sa *ikeSA, innerType uint8, plain []byte, from
 	if multi {
 		// The request went to several addresses, so this answer does not show
 		// which one works: check the latest one with a new request (§3.7).
-		if conn != nil {
-			s.startRRCheck(conn, sa, addr)
-		}
+		s.startRRCheck(sa, addr, nat)
 		return
 	}
 
 	oldAddr := sa.remoteAddr
-	if err := s.migrateMobikeXFRM(sa, addr); err != nil {
+	if err := s.migrateMobikeXFRM(sa, addr, nat); err != nil {
 		s.log.Error("MOBIKE: XFRM migration failed", "err", err, "imsi", sa.imsi, "new_addr", addr)
 		return
 	}
+	if nat != sa.natT {
+		// §3.5: NAT traversal follows the NAT detection of the new path.
+		s.log.Info("MOBIKE: UDP encapsulation of ESP changed with the path", "imsi", sa.imsi, "nat", nat, "new_addr", addr)
+	}
+	sa.natT = nat
 	sa.remoteAddr = addr
 	if s.sessions != nil && sa.sessionID != "" {
 		if sess := s.sessions.Get(sa.sessionID); sess != nil {
@@ -679,9 +713,10 @@ func (s *Server) handleRRResponse(sa *ikeSA, innerType uint8, plain []byte, from
 		"rr_check_ms", time.Since(started).Milliseconds())
 }
 
-// migrateMobikeXFRM replaces the XFRM CHILD SA outer endpoints.
+// migrateMobikeXFRM replaces the XFRM CHILD SA outer endpoints, with ESP
+// UDP-encapsulated on the new path when nat is set.
 // Must be called with sa.mu held.
-func (s *Server) migrateMobikeXFRM(sa *ikeSA, newRemote *net.UDPAddr) error {
+func (s *Server) migrateMobikeXFRM(sa *ikeSA, newRemote *net.UDPAddr, nat bool) error {
 	var remoteTS *net.IPNet
 	if s.sessions != nil && sa.sessionID != "" {
 		if sess := s.sessions.Get(sa.sessionID); sess != nil {
@@ -740,6 +775,7 @@ func (s *Server) migrateMobikeXFRM(sa *ikeSA, newRemote *net.UDPAddr) error {
 	newParams := base
 	newParams.RemoteIP = newRemote.IP
 	newParams.NATTDstPort = newRemote.Port
+	newParams.NATT = nat
 
 	return xfrm.MigrateChildSA(oldParams, newParams)
 }
@@ -880,10 +916,7 @@ func (s *Server) halfOpenReaperLoop() {
 // sendDPDProbe sends an empty INFORMATIONAL request to the UE as a liveness probe.
 // Must be called with sa.mu held. sa.state must be ikeStateEstablished.
 func (s *Server) sendDPDProbe(sa *ikeSA) {
-	conn := s.conn500
-	if sa.natT {
-		conn = s.conn4500
-	}
+	conn, marker := s.ikeConn(sa)
 	if conn == nil {
 		return
 	}
@@ -893,7 +926,7 @@ func (s *Server) sendDPDProbe(sa *ikeSA) {
 		// lost, or a UE request cleared the probe state before it came): the
 		// UE accepts no new message ID before it (RFC 7296 §2.3), so the probe
 		// is that request again.
-		s.send(conn, sa.remoteAddr, sa.reqPacket, sa.natT)
+		s.send(conn, sa.remoteAddr, sa.reqPacket, marker)
 		sa.dpdMsgID = sa.reqMsgID
 		sa.dpdSentAt = time.Now()
 		s.log.Debug("DPD probe sent (earlier request retransmitted)", "imsi", sa.imsi, "msg_id", sa.reqMsgID)
@@ -908,7 +941,7 @@ func (s *Server) sendDPDProbe(sa *ikeSA) {
 	}
 	sa.ourMsgID++
 	sa.reqMsgID, sa.reqPacket = msgID, pkt
-	s.send(conn, sa.remoteAddr, pkt, sa.natT)
+	s.send(conn, sa.remoteAddr, pkt, marker)
 
 	sa.dpdMsgID = msgID
 	sa.dpdSentAt = time.Now()

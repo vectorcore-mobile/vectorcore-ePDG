@@ -129,6 +129,9 @@ func (s *Server) handleIKEAuth(conn *net.UDPConn, remote *net.UDPAddr, pkt []byt
 		s.log.Warn("IKE_AUTH: decrypt failed", "err", err, "remote", remote)
 		return
 	}
+	if natt {
+		sa.ikeOn4500 = true
+	}
 
 	payloads, err := parseAuthPayloads(innerType, plain)
 	if err != nil {

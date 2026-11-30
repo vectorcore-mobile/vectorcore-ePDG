@@ -215,6 +215,7 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 		spiR:        spiR,
 		remoteAddr:  remote,
 		natT:        natDetected,
+		ikeOn4500:   natt || natDetected,
 		nonceI:      nonceI,
 		nonceR:      nonceR,
 		proposal:    prop,

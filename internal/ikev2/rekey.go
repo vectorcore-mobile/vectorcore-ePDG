@@ -200,12 +200,17 @@ func (s *Server) handleCreateChildSA(conn *net.UDPConn, remote *net.UDPAddr, pkt
 		return
 	}
 	sa.lastSeen = time.Now()
-	natt := sa.natT
+	// Responses go back the way the request came; natt only selects the
+	// non-ESP marker. ESP encapsulation of the new CHILD SA follows sa.natT.
+	natt := s.isPort4500(conn)
 
 	innerType, plain, err := decryptSK(sa.saKey, pkt)
 	if err != nil {
 		s.log.Warn("CREATE_CHILD_SA: decrypt failed", "err", err, "remote", remote)
 		return
+	}
+	if natt {
+		sa.ikeOn4500 = true
 	}
 
 	pl, err := parseChildSAPayloads(innerType, plain)
@@ -327,7 +332,7 @@ func (s *Server) handleChildSARekey(conn *net.UDPConn, remote *net.UDPAddr, sa *
 		EncAlgName:   encrName,
 		IntAlgName:   integName,
 		IntTruncBits: integTrunc,
-		NATT:         natt,
+		NATT:         sa.natT,
 		NATTSrcPort:  nattPort,
 		NATTDstPort:  remote.Port,
 		LocalTS:      localTS,
@@ -469,6 +474,7 @@ func (s *Server) handleIKESARekey(conn *net.UDPConn, remote *net.UDPAddr, sa *ik
 		spiR:          newSPIR,
 		remoteAddr:    sa.remoteAddr,
 		natT:          sa.natT,
+		ikeOn4500:     sa.ikeOn4500,
 		nonceI:        nonceI,
 		nonceR:        nonceR,
 		proposal:      newProp,

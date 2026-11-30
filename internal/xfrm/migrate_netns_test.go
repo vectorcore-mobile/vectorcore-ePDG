@@ -208,3 +208,30 @@ func TestMigrateChildSAFailureRestoresOldPath(t *testing.T) {
 	}
 	checkMigrated(t, old)
 }
+
+// MOBIKE moving the UE out of a NAT and back: the states lose and regain
+// their UDP encapsulation with the path, and keep their sequence numbers.
+func TestMigrateChildSATogglesUDPEncapsulation(t *testing.T) {
+	inFreshNetns(t)
+	behindNAT := migrateTestParams("198.51.100.10", 61000)
+	if err := InstallChildSA(behindNAT); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+
+	public := migrateTestParams("203.0.113.20", 4500)
+	public.NATT = false
+	if err := MigrateChildSA(behindNAT, public); err != nil {
+		t.Fatalf("MigrateChildSA (leave NAT): %v", err)
+	}
+	for spi, st := range kernelStates(t) {
+		if st.Encap != nil {
+			t.Fatalf("state %#x still UDP-encapsulated after leaving the NAT: %+v", spi, st.Encap)
+		}
+	}
+
+	backBehindNAT := migrateTestParams("198.51.100.10", 62000)
+	if err := MigrateChildSA(public, backBehindNAT); err != nil {
+		t.Fatalf("MigrateChildSA (enter NAT): %v", err)
+	}
+	checkMigrated(t, backBehindNAT)
+}

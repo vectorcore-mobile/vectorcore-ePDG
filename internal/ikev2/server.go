@@ -429,3 +429,26 @@ func setUDPEncapESP(conn *net.UDPConn) error {
 	}
 	return setSockOptErr
 }
+
+// isPort4500 reports whether conn is one of the NAT-T (port 4500) sockets, on
+// which every IKE message carries the non-ESP marker (RFC 3948 §2.2).
+func (s *Server) isPort4500(conn *net.UDPConn) bool {
+	return conn != nil && (conn == s.conn4500 || conn == s.conn4500v6)
+}
+
+// ikeConn returns the socket for a request of ours to the UE, and whether it
+// needs the non-ESP marker: port 4500 once the UE uses it for IKE, port 500
+// otherwise, in the UE's address family.
+func (s *Server) ikeConn(sa *ikeSA) (*net.UDPConn, bool) {
+	v6 := sa.remoteAddr != nil && sa.remoteAddr.IP.To4() == nil
+	switch {
+	case sa.ikeOn4500 && v6:
+		return s.conn4500v6, true
+	case sa.ikeOn4500:
+		return s.conn4500, true
+	case v6:
+		return s.conn500v6, false
+	default:
+		return s.conn500, false
+	}
+}

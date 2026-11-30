@@ -86,6 +86,6 @@ func (s *Server) sendInvalidIKESPI(conn *net.UDPConn, remote *net.UDPAddr, hdr *
 	// Notify payload: no next payload, not critical, no protocol, no SPI.
 	binary.BigEndian.PutUint16(n[2:], notifyLen)
 	binary.BigEndian.PutUint16(n[6:], message.INVALID_IKE_SPI)
-	s.send(conn, remote, out, conn == s.conn4500)
+	s.send(conn, remote, out, s.isPort4500(conn))
 	s.log.Info("INVALID_IKE_SPI sent", "spi_i", hdr.InitiatorSPI, "exchange", hdr.ExchangeType, "remote", remote)
 }

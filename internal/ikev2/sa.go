@@ -27,8 +27,14 @@ type ikeSA struct {
 
 	// Remote endpoint (may change on NAT-T migration)
 	remoteAddr *net.UDPAddr
-	// True when both IKE and ESP traffic use port 4500 (NAT detected).
+	// natT: a NAT is on the path (RFC 7296 §2.23), so ESP is UDP-encapsulated
+	// on port 4500 (RFC 3948). MOBIKE can turn it on or off when the UE moves.
 	natT bool
+	// ikeOn4500: IKE messages to and from the UE go over port 4500 with the
+	// non-ESP marker. Independent of natT: a MOBIKE UE keeps using port 4500
+	// for IKE when it leaves the NAT. Only ever turns on: a UE that has moved
+	// to port 4500 stays there (RFC 7296 §2.23).
+	ikeOn4500 bool
 
 	// Nonces
 	nonceI []byte
@@ -98,6 +104,7 @@ type ikeSA struct {
 	rrTries     int
 	rrMultiAddr bool // the same request went to more than one address
 	rrWaitPrev  bool // rrPacket is an earlier unanswered request resent to rrAddr; COOKIE2 follows its answer
+	rrNATT      bool // NAT on the path to rrAddr: ESP is UDP-encapsulated once the SAs move there
 	rrStarted   time.Time
 
 	// VoLTE→VoWiFi handover (3GPP TS 24.302 §8.2.3).
