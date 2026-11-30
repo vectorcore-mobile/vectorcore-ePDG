@@ -42,18 +42,32 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 		return
 	}
 
-	// Handle UE's response to our DPD probe (no decrypt needed — it's empty).
+	// The UE answering one of our requests (DPD probe or return routability check).
 	if isUEResponse {
 		sa.mu.Lock()
-		if sa.rrPending && hdr.MessageID == sa.rrMsgID && sa.state == ikeStateEstablished {
-			s.handleRRResponse(sa, pkt, remote)
-		} else if !sa.dpdSentAt.IsZero() && hdr.MessageID == sa.dpdMsgID {
+		defer sa.mu.Unlock()
+		if sa.saKey == nil {
+			return
+		}
+		// Only a response with a valid ICV may open our request window again
+		// or count as a sign of life.
+		innerType, plain, err := decryptSK(sa.saKey, pkt)
+		if err != nil {
+			s.log.Warn("INFORMATIONAL: response decrypt failed", "err", err, "msg_id", hdr.MessageID, "remote", remote)
+			return
+		}
+		if sa.reqPacket != nil && hdr.MessageID == sa.reqMsgID {
+			sa.reqPacket = nil
+		}
+		if !sa.dpdSentAt.IsZero() && hdr.MessageID == sa.dpdMsgID {
 			sa.lastSeen = time.Now()
 			sa.dpdSentAt = time.Time{}
 			sa.dpdMsgID = 0
 			s.log.Debug("INFORMATIONAL: DPD response received", "imsi", sa.imsi, "msg_id", hdr.MessageID)
 		}
-		sa.mu.Unlock()
+		if sa.rrPending && hdr.MessageID == sa.rrMsgID && sa.state == ikeStateEstablished {
+			s.handleRRResponse(sa, innerType, plain, remote)
+		}
 		return
 	}
 
@@ -502,6 +516,29 @@ func (s *Server) handleUpdateSA(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeS
 // startRRCheck sends our own INFORMATIONAL request with a fresh COOKIE2 to addr.
 // Must be called with sa.mu held.
 func (s *Server) startRRCheck(conn *net.UDPConn, sa *ikeSA, addr *net.UDPAddr) {
+	if sa.reqPacket != nil {
+		// An earlier request of ours is still unanswered, typically a DPD probe
+		// that went to the old path after it died. The UE accepts no new
+		// message ID before it (RFC 7296 §2.3), so a COOKIE2 request sent now
+		// would be dropped. Resend that request unchanged to the new address;
+		// the COOKIE2 request follows once it is answered.
+		sa.rrPending = true
+		sa.rrWaitPrev = true
+		sa.rrAddr = addr
+		sa.rrCookie = nil
+		sa.rrMsgID = sa.reqMsgID
+		sa.rrPacket = sa.reqPacket
+		sa.rrTries = 0
+		sa.rrMultiAddr = false
+		sa.rrStarted = time.Now()
+		msgID := sa.rrMsgID
+		s.send(conn, addr, sa.rrPacket, sa.natT)
+		s.log.Info("MOBIKE: earlier request unanswered, resending it to the new address before the return routability check",
+			"imsi", sa.imsi, "new_addr", addr, "msg_id", msgID)
+		time.AfterFunc(rrRetransmit, func() { s.rrTimerFired(sa, msgID) })
+		return
+	}
+
 	cookie := make([]byte, 16)
 	if _, err := rand.Read(cookie); err != nil {
 		s.log.Error("MOBIKE: cookie2 gen failed", "err", err)
@@ -514,19 +551,14 @@ func (s *Server) startRRCheck(conn *net.UDPConn, sa *ikeSA, addr *net.UDPAddr) {
 		s.log.Error("MOBIKE: encode COOKIE2 request failed", "err", err)
 		return
 	}
-	totalLen, err := encryptedSKMessageLen(sa.saKey, len(plain))
-	if err != nil {
-		s.log.Error("MOBIKE: COOKIE2 request length", "err", err)
-		return
-	}
 	msgID := sa.ourMsgID
-	hdrBytes := buildIKERequestHeaderBytes(sa.spiI, sa.spiR, message.INFORMATIONAL, msgID, totalLen)
-	pkt, err := encryptSK(sa.saKey, uint8(inner[0].Type()), plain, hdrBytes)
+	pkt, err := buildEncryptedRequest(sa, message.INFORMATIONAL, msgID, uint8(inner[0].Type()), plain)
 	if err != nil {
-		s.log.Error("MOBIKE: encrypt COOKIE2 request failed", "err", err)
+		s.log.Error("MOBIKE: build COOKIE2 request failed", "err", err)
 		return
 	}
 	sa.ourMsgID++
+	sa.reqMsgID, sa.reqPacket = msgID, pkt
 
 	sa.rrPending = true
 	sa.rrAddr = addr
@@ -549,6 +581,7 @@ func (sa *ikeSA) clearRR() {
 	sa.rrPacket = nil
 	sa.rrTries = 0
 	sa.rrMultiAddr = false
+	sa.rrWaitPrev = false
 }
 
 // rrTimerFired retransmits the COOKIE2 request or gives the move up.
@@ -576,12 +609,30 @@ func (s *Server) rrTimerFired(sa *ikeSA, msgID uint32) {
 	time.AfterFunc(rrRetransmit, func() { s.rrTimerFired(sa, msgID) })
 }
 
-// handleRRResponse processes the UE's answer to our COOKIE2 request.
+// handleRRResponse processes the UE's answer (already decrypted and verified)
+// to our COOKIE2 request, or to the earlier request resent ahead of it.
 // Must be called with sa.mu held.
-func (s *Server) handleRRResponse(sa *ikeSA, pkt []byte, from *net.UDPAddr) {
-	innerType, plain, err := decryptSK(sa.saKey, pkt)
-	if err != nil {
-		s.log.Warn("MOBIKE: return routability response decrypt failed", "err", err, "remote", from)
+func (s *Server) handleRRResponse(sa *ikeSA, innerType uint8, plain []byte, from *net.UDPAddr) {
+	conn := s.conn500
+	if sa.natT {
+		conn = s.conn4500
+	}
+	if sa.rrWaitPrev {
+		// The earlier request is answered, the window is open: the COOKIE2
+		// request can go out now. Its answer, not this one, proves the address.
+		addr, started := sa.rrAddr, sa.rrStarted
+		sa.lastSeen = time.Now()
+		sa.clearRR()
+		if sameUDPAddr(sa.remoteAddr, addr) {
+			s.log.Info("MOBIKE: UE is back on the current path, nothing to move", "imsi", sa.imsi, "addr", addr)
+			return
+		}
+		if conn != nil {
+			s.startRRCheck(conn, sa, addr)
+			if sa.rrPending {
+				sa.rrStarted = started
+			}
+		}
 		return
 	}
 	echo, found := notifyData(innerType, plain, message.COOKIE2)
@@ -601,10 +652,6 @@ func (s *Server) handleRRResponse(sa *ikeSA, pkt []byte, from *net.UDPAddr) {
 	if sameUDPAddr(sa.remoteAddr, addr) {
 		s.log.Info("MOBIKE: UE is back on the current path, nothing to move", "imsi", sa.imsi, "addr", addr)
 		return
-	}
-	conn := s.conn500
-	if sa.natT {
-		conn = s.conn4500
 	}
 	if multi {
 		// The request went to several addresses, so this answer does not show
@@ -833,9 +880,6 @@ func (s *Server) halfOpenReaperLoop() {
 // sendDPDProbe sends an empty INFORMATIONAL request to the UE as a liveness probe.
 // Must be called with sa.mu held. sa.state must be ikeStateEstablished.
 func (s *Server) sendDPDProbe(sa *ikeSA) {
-	msgID := sa.ourMsgID
-	sa.ourMsgID++
-
 	conn := s.conn500
 	if sa.natT {
 		conn = s.conn4500
@@ -844,32 +888,56 @@ func (s *Server) sendDPDProbe(sa *ikeSA) {
 		return
 	}
 
-	if err := s.sendEncryptedRequest(conn, sa.remoteAddr, sa, message.INFORMATIONAL, msgID, 0, nil, sa.natT); err != nil {
-		s.log.Warn("DPD probe send failed", "imsi", sa.imsi, "err", err)
+	if sa.reqPacket != nil {
+		// Our previous request was never answered (its response may have been
+		// lost, or a UE request cleared the probe state before it came): the
+		// UE accepts no new message ID before it (RFC 7296 §2.3), so the probe
+		// is that request again.
+		s.send(conn, sa.remoteAddr, sa.reqPacket, sa.natT)
+		sa.dpdMsgID = sa.reqMsgID
+		sa.dpdSentAt = time.Now()
+		s.log.Debug("DPD probe sent (earlier request retransmitted)", "imsi", sa.imsi, "msg_id", sa.reqMsgID)
 		return
 	}
+
+	msgID := sa.ourMsgID
+	pkt, err := buildEncryptedRequest(sa, message.INFORMATIONAL, msgID, 0, nil)
+	if err != nil {
+		s.log.Warn("DPD probe build failed", "imsi", sa.imsi, "err", err)
+		return
+	}
+	sa.ourMsgID++
+	sa.reqMsgID, sa.reqPacket = msgID, pkt
+	s.send(conn, sa.remoteAddr, pkt, sa.natT)
 
 	sa.dpdMsgID = msgID
 	sa.dpdSentAt = time.Now()
 	s.log.Debug("DPD probe sent", "imsi", sa.imsi, "msg_id", msgID)
 }
 
-// sendEncryptedRequest encrypts and sends an IKE request message initiated by the ePDG
-// (as IKE responder). Differs from sendEncryptedRaw in that the IKE header flags are
-// 0x00 — no Initiator bit (ePDG is IKE responder), no Response bit (this is a request).
-func (s *Server) sendEncryptedRequest(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeSA, exchType uint8, msgID uint32, innerNextPayload uint8, plain []byte, natt bool) error {
+// buildEncryptedRequest encrypts an IKE request initiated by the ePDG (as IKE
+// responder): header flags 0x00 — no Initiator bit (the ePDG is the IKE
+// responder), no Response bit. The bytes are returned so that the request can
+// be retransmitted unchanged.
+func buildEncryptedRequest(sa *ikeSA, exchType uint8, msgID uint32, innerNextPayload uint8, plain []byte) ([]byte, error) {
 	totalLen, err := encryptedSKMessageLen(sa.saKey, len(plain))
 	if err != nil {
-		return fmt.Errorf("compute message length: %w", err)
+		return nil, fmt.Errorf("compute message length: %w", err)
 	}
-
 	hdrBytes := buildIKERequestHeaderBytes(sa.spiI, sa.spiR, exchType, msgID, totalLen)
-
 	out, err := encryptSK(sa.saKey, innerNextPayload, plain, hdrBytes)
 	if err != nil {
-		return fmt.Errorf("encrypt: %w", err)
+		return nil, fmt.Errorf("encrypt: %w", err)
 	}
+	return out, nil
+}
 
+// sendEncryptedRequest builds an ePDG-initiated request and sends it once.
+func (s *Server) sendEncryptedRequest(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeSA, exchType uint8, msgID uint32, innerNextPayload uint8, plain []byte, natt bool) error {
+	out, err := buildEncryptedRequest(sa, exchType, msgID, innerNextPayload, plain)
+	if err != nil {
+		return err
+	}
 	s.send(conn, remote, out, natt)
 	return nil
 }

@@ -56,6 +56,13 @@ type ikeSA struct {
 	dpdMsgID  uint32    // message ID of the outstanding probe (0 = none pending)
 	dpdSentAt time.Time // when the probe was sent (zero = no probe pending)
 
+	// Our last request (DPD probe or COOKIE2 check), exactly as sent, while the
+	// UE has not answered it (under mu). IKEv2 runs with a window of one
+	// (RFC 7296 §2.3): the UE drops a request with the next message ID until it
+	// has seen this one, so it is retransmitted instead of a new one being sent.
+	reqMsgID  uint32
+	reqPacket []byte // nil = no request of ours outstanding
+
 	// IKE_AUTH EAP-AKA round state (under mu).
 	eapRound            int    // 0 = first IKE_AUTH not yet seen
 	swmSessionID        string // Diameter session ID across EAP rounds
@@ -93,6 +100,7 @@ type ikeSA struct {
 	rrPacket    []byte // encrypted request, resent as-is on retransmission
 	rrTries     int
 	rrMultiAddr bool // the same request went to more than one address
+	rrWaitPrev  bool // rrPacket is an earlier unanswered request resent to rrAddr; COOKIE2 follows its answer
 	rrStarted   time.Time
 
 	// VoLTE→VoWiFi handover (3GPP TS 24.302 §8.2.3).
