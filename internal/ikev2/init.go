@@ -157,8 +157,9 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 	natDetected := natt // already on 4500 → NAT known from the start
 	if !natDetected {
 		// Compared against the same local address our own
-		// NAT_DETECTION_SOURCE_IP below is computed from.
-		natDetected = detectNAT(notifyPayloads, remote, conn.LocalAddr().(*net.UDPAddr), spiI, spiR)
+		// NAT_DETECTION_SOURCE_IP below is computed from. The UE hashed
+		// SPIr = 0 (see detectNAT), not the spiR generated above.
+		natDetected = detectNAT(notifyPayloads, remote, conn.LocalAddr().(*net.UDPAddr), spiI)
 	}
 
 	// Derive all IKE SA keying material (RFC 7296 §2.14).
@@ -259,7 +260,16 @@ func findNotifyData(notifies []*message.Notification, notifyType uint16) []byte 
 
 // detectNAT evaluates the initiator's NAT detection notifies in IKE_SA_INIT.
 // It returns true when a NAT is between the UE and the ePDG, on either side.
-func detectNAT(notifies []*message.Notification, remote, local *net.UDPAddr, spiI, spiR uint64) bool {
+//
+// RFC 7296 §2.23: the hashes cover the SPIs as they appear in the header of
+// the packet that carries them. The IKE_SA_INIT request is sent before the
+// initiator knows the responder SPI, so its hashes use SPIr = 0. Hashing our
+// own freshly generated SPIr instead made every UE look NATed, so its CHILD SA
+// got UDP encapsulation while a UE without a NAT sends plain ESP.
+// Fix credit: itskimffs/vectorcore-ePDG commit 7db8279 ("NAT-T: hash SPIr = 0
+// in IKE_SA_INIT").
+func detectNAT(notifies []*message.Notification, remote, local *net.UDPAddr, spiI uint64) bool {
+	const spiR = 0 // not yet known to the initiator
 	var src, dst [][]byte
 	for _, n := range notifies {
 		switch n.NotifyMessageType {

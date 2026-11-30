@@ -16,7 +16,8 @@ func natNotify(typ uint16, data []byte) *message.Notification {
 }
 
 func TestDetectNAT(t *testing.T) {
-	const spiI, spiR = 0x1111, 0x2222
+	// The IKE_SA_INIT request is hashed with SPIr = 0 (RFC 7296 §2.23).
+	const spiI, spiR = 0x1111, 0
 	ue := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 500}          // as the packet arrived
 	epdg := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 500}          // our listening address
 	epdgPublic := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 500} // what a UE behind our 1:1 NAT dials
@@ -50,9 +51,35 @@ func TestDetectNAT(t *testing.T) {
 		{"wildcard listen address", []*message.Notification{src(ue), dst(epdg)}, &net.UDPAddr{IP: net.IPv4zero, Port: 500}, true},
 	}
 	for _, c := range cases {
-		if got := detectNAT(c.notifies, ue, c.local, spiI, spiR); got != c.want {
+		if got := detectNAT(c.notifies, ue, c.local, spiI); got != c.want {
 			t.Errorf("%s: detectNAT = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// TestDetectNATZeroResponderSPI: a UE without a NAT hashes SPIr = 0 in its
+// IKE_SA_INIT request, since it does not know the responder SPI yet. Such a UE
+// must not be seen as NATed. Regression for the SPIr the ePDG generated being
+// hashed instead (credit: itskimffs/vectorcore-ePDG commit 7db8279).
+func TestDetectNATZeroResponderSPI(t *testing.T) {
+	const spiI, ourSPIr = 0x1111, 0x2222
+	ue := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 500}
+	epdg := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 500}
+
+	asUESends := []*message.Notification{
+		natNotify(message.NAT_DETECTION_SOURCE_IP, natHash(spiI, 0, ue.IP, uint16(ue.Port))),
+		natNotify(message.NAT_DETECTION_DESTINATION_IP, natHash(spiI, 0, epdg.IP, uint16(epdg.Port))),
+	}
+	if detectNAT(asUESends, ue, epdg, spiI) {
+		t.Fatal("UE without NAT, hashes with SPIr = 0: detectNAT = true, want false")
+	}
+
+	withOurSPIr := []*message.Notification{
+		natNotify(message.NAT_DETECTION_SOURCE_IP, natHash(spiI, ourSPIr, ue.IP, uint16(ue.Port))),
+		natNotify(message.NAT_DETECTION_DESTINATION_IP, natHash(spiI, ourSPIr, epdg.IP, uint16(epdg.Port))),
+	}
+	if !detectNAT(withOurSPIr, ue, epdg, spiI) {
+		t.Fatal("hashes over a non-zero SPIr cannot come from an IKE_SA_INIT request and must not match")
 	}
 }
 
