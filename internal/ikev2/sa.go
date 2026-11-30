@@ -61,6 +61,7 @@ type ikeSA struct {
 	ourMsgID  uint32    // counter for INFORMATIONAL requests we send (under mu)
 	dpdMsgID  uint32    // message ID of the outstanding probe (0 = none pending)
 	dpdSentAt time.Time // when the probe was sent (zero = no probe pending)
+	dpdLastTx time.Time // last (re)transmission of the probe
 
 	// Our last request (DPD probe or COOKIE2 check), exactly as sent, while the
 	// UE has not answered it (under mu). IKEv2 runs with a window of one

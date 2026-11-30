@@ -121,14 +121,17 @@ func (s *Server) handleIKEAuth(conn *net.UDPConn, remote *net.UDPAddr, pkt []byt
 		s.log.Warn("IKE_AUTH: SA not in auth state", "state", sa.state, "msg_id", hdr.MessageID, "remote", remote)
 		return
 	}
-	sa.remoteAddr = remote
-	sa.lastSeen = time.Now()
-
 	innerType, plain, err := decryptSK(sa.saKey, pkt)
 	if err != nil {
 		s.log.Warn("IKE_AUTH: decrypt failed", "err", err, "remote", remote)
 		return
 	}
+	// Follow the UE's address and count it alive only once the message passed
+	// the integrity check: an unprotected packet with the right SPIs must not
+	// redirect the SA (RFC 7296 §2.4, §2.23). Liveness part after
+	// itskimffs/vectorcore-ePDG commit e2905ed.
+	sa.remoteAddr = remote
+	sa.lastSeen = time.Now()
 	if natt {
 		sa.ikeOn4500 = true
 	}

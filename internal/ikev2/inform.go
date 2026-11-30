@@ -81,17 +81,21 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 
 	// Responses go back on the socket the request came in on.
 	natt := s.isPort4500(conn)
-	sa.lastSeen = time.Now()
-	// Clear any pending DPD probe — the UE is clearly alive.
-	if !sa.dpdSentAt.IsZero() {
-		sa.dpdSentAt = time.Time{}
-		sa.dpdMsgID = 0
-	}
 
 	innerType, plain, err := decryptSK(sa.saKey, pkt)
 	if err != nil {
 		s.log.Warn("INFORMATIONAL: decrypt failed", "err", err, "remote", remote)
 		return
+	}
+	// Only a request that passed the integrity check proves the UE is alive
+	// (RFC 7296 §2.4); before, any packet with the right SPIs kept the SA up.
+	// The outstanding probe itself stays in reqPacket and is resent with its
+	// Message ID by the next sendDPDProbe. Credit: itskimffs/vectorcore-ePDG
+	// commit e2905ed.
+	sa.lastSeen = time.Now()
+	if !sa.dpdSentAt.IsZero() {
+		sa.dpdSentAt = time.Time{}
+		sa.dpdMsgID = 0
 	}
 	if natt {
 		sa.ikeOn4500 = true
@@ -845,10 +849,16 @@ func (s *Server) reaperLoop() {
 				// Probe is outstanding — check if it has timed out.
 				if time.Since(sa.dpdSentAt) > timeout {
 					s.log.Info("DPD timeout: tearing down IKE SA",
-						"imsi", sa.imsi, "spi_i", spiI,
+						"imsi", sa.imsi, "spi_i", spiI, "msg_id", sa.dpdMsgID,
 						"probe_sent_ago", time.Since(sa.dpdSentAt).Round(time.Second))
 					sa.state = ikeStateDeleting
 					s.fullTeardown(sa, "dpd_timeout")
+				} else if time.Since(sa.dpdLastTx) >= tick {
+					// RFC 7296 §2.1: retransmit an unanswered request, unchanged,
+					// until the timeout. Before, the probe went out once, so a
+					// single lost packet tore down a UE without its own liveness
+					// checks. Credit: itskimffs/vectorcore-ePDG commit e2905ed.
+					s.retransmitDPDProbe(sa)
 				}
 			}
 			sa.mu.Unlock()
@@ -930,6 +940,7 @@ func (s *Server) sendDPDProbe(sa *ikeSA) {
 		s.send(conn, sa.remoteAddr, sa.reqPacket, marker)
 		sa.dpdMsgID = sa.reqMsgID
 		sa.dpdSentAt = time.Now()
+		sa.dpdLastTx = sa.dpdSentAt
 		s.log.Debug("DPD probe sent (earlier request retransmitted)", "imsi", sa.imsi, "msg_id", sa.reqMsgID)
 		return
 	}
@@ -946,7 +957,25 @@ func (s *Server) sendDPDProbe(sa *ikeSA) {
 
 	sa.dpdMsgID = msgID
 	sa.dpdSentAt = time.Now()
+	sa.dpdLastTx = sa.dpdSentAt
 	s.log.Debug("DPD probe sent", "imsi", sa.imsi, "msg_id", msgID)
+}
+
+// retransmitDPDProbe resends the outstanding probe exactly as first sent, with
+// its Message ID (RFC 7296 §2.1). Based on itskimffs/vectorcore-ePDG commit
+// e2905ed. Must be called with sa.mu held.
+func (s *Server) retransmitDPDProbe(sa *ikeSA) {
+	if sa.reqPacket == nil || sa.reqMsgID != sa.dpdMsgID {
+		return
+	}
+	conn, marker := s.ikeConn(sa)
+	if conn == nil {
+		return
+	}
+	s.send(conn, sa.remoteAddr, sa.reqPacket, marker)
+	sa.dpdLastTx = time.Now()
+	s.log.Debug("DPD probe retransmitted", "imsi", sa.imsi, "msg_id", sa.dpdMsgID,
+		"probe_sent_ago", time.Since(sa.dpdSentAt).Round(time.Second))
 }
 
 // buildEncryptedRequest encrypts an IKE request initiated by the ePDG (as IKE

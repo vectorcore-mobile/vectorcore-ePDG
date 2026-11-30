@@ -199,7 +199,6 @@ func (s *Server) handleCreateChildSA(conn *net.UDPConn, remote *net.UDPAddr, pkt
 		s.log.Warn("CREATE_CHILD_SA: SA not established", "state", sa.state, "remote", remote)
 		return
 	}
-	sa.lastSeen = time.Now()
 	// Responses go back the way the request came; natt only selects the
 	// non-ESP marker. ESP encapsulation of the new CHILD SA follows sa.natT.
 	natt := s.isPort4500(conn)
@@ -209,6 +208,9 @@ func (s *Server) handleCreateChildSA(conn *net.UDPConn, remote *net.UDPAddr, pkt
 		s.log.Warn("CREATE_CHILD_SA: decrypt failed", "err", err, "remote", remote)
 		return
 	}
+	// Liveness only after the integrity check (RFC 7296 §2.4). Credit:
+	// itskimffs/vectorcore-ePDG commit e2905ed.
+	sa.lastSeen = time.Now()
 	if natt {
 		sa.ikeOn4500 = true
 	}
