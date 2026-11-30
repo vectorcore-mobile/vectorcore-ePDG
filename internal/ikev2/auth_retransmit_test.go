@@ -132,3 +132,27 @@ func TestIKEAuthRetransmissionWithBadIntegrityDropped(t *testing.T) {
 		t.Fatal("a tampered retransmission was answered")
 	}
 }
+
+// The EAP challenge (response to round 1) was lost: the UE resends its round1
+// request, which carries no EAP payload. It must get the same challenge from
+// the response cache, not be treated as a new EAP round.
+func TestIKEAuthRound1RetransmissionResendsCachedChallenge(t *testing.T) {
+	srv, srvConn, ueConn, sa := retransmitTestSetup(t)
+	ueAddr := ueConn.LocalAddr().(*net.UDPAddr)
+
+	if err := srv.sendEncryptedRaw(srvConn, ueAddr, sa, message.IKE_AUTH, 1, 0, []byte("IDr, CERT, AUTH, EAP-Request/AKA-Challenge"), false); err != nil {
+		t.Fatalf("sendEncryptedRaw: %v", err)
+	}
+	first := readUE(t, ueConn) // the challenge the UE "lost"
+	sa.eapRound = 1
+
+	pkt, hdr := ueRequest(t, sa, 1, []byte("IDi, IDr, SA, TS, CP (round 1 again)"))
+	srv.handleIKEAuth(srvConn, ueAddr, pkt, hdr, false)
+
+	if again := readUE(t, ueConn); !bytes.Equal(again, first) {
+		t.Fatal("retransmitted round1 request did not get the cached EAP challenge")
+	}
+	if sa.eapRound != 1 {
+		t.Fatalf("eapRound = %d, want 1", sa.eapRound)
+	}
+}

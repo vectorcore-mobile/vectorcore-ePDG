@@ -64,15 +64,13 @@ type ikeSA struct {
 	reqPacket []byte // nil = no request of ours outstanding
 
 	// IKE_AUTH EAP-AKA round state (under mu).
-	eapRound            int    // 0 = first IKE_AUTH not yet seen
-	swmSessionID        string // Diameter session ID across EAP rounds
-	imsi                string
-	nai                 string
-	apn                 string
-	msk                 []byte // set on EAP-AKA success
-	eapChallengeMsgID   uint32 // message ID of the round1 IKE_AUTH we responded to
-	eapChallengePayload []byte // cached EAP challenge bytes; retransmit if UE resends round1
-	eapOnly             bool   // UE sent EAP_ONLY_AUTHENTICATION (RFC 5998): no CERT/signature AUTH in round 1
+	eapRound     int    // 0 = first IKE_AUTH not yet seen
+	swmSessionID string // Diameter session ID across EAP rounds
+	imsi         string
+	nai          string
+	apn          string
+	msk          []byte // set on EAP-AKA success
+	eapOnly      bool   // UE sent EAP_ONLY_AUTHENTICATION (RFC 5998): no CERT/signature AUTH in round 1
 
 	// Last IKE_AUTH response sent, exactly as sent (encrypted, without the
 	// non-ESP marker), and its message ID (under mu). RFC 7296 §2.1: a
@@ -87,8 +85,7 @@ type ikeSA struct {
 	cpWantsPrivatePCSCF6 bool
 
 	// MOBIKE (RFC 4555) state (under mu).
-	mobikeEnabled bool   // negotiated in IKE_AUTH; permits UPDATE_SA_ADDRESSES handling
-	cookie2       []byte // unused (kept for the rekey copy); see rr* below
+	mobikeEnabled bool // negotiated in IKE_AUTH; permits UPDATE_SA_ADDRESSES handling
 
 	// Return routability check in flight (RFC 4555 §3.7): our own INFORMATIONAL
 	// request carrying COOKIE2, sent to the address the UE announced. The IPsec

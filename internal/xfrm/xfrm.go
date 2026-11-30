@@ -238,10 +238,9 @@ func algoState(p ChildSAParams, encKey, intKey []byte) (auth, crypt, aead *netli
 }
 
 // reqidFor gives every UE its own reqid, derived from its inner (PAA) address.
-// voxbee lab: without it the policy templates (outer src/dst, proto ESP, reqid 0)
-// match the SAs of every UE that shares the same outer address — several UEs
-// behind one NAT, or several test UEs on one host — and the kernel sends the
-// downlink of all of them through one SA.
+// Without it the policy templates (outer src/dst, proto ESP, reqid 0) match the
+// SAs of every UE that shares the same outer address — several UEs behind one
+// NAT — and the kernel sends the downlink of all of them through one SA.
 func reqidFor(p ChildSAParams) int {
 	if p.RemoteTS == nil {
 		return 0

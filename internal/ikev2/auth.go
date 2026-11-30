@@ -367,10 +367,9 @@ func (s *Server) handleAuthRound1(conn *net.UDPConn, remote *net.UDPAddr, sa *ik
 	}
 
 	// Build response: IDr, [CERT], EAP.
+	// A retransmitted round1 request gets this response again from the
+	// IKE_AUTH response cache (authRespRaw, see handleIKEAuth).
 	s.sendEAPResponse(conn, remote, sa, hdr.MessageID, result.EAPPayload, true, natt)
-	// Cache so we can retransmit if the UE doesn't receive our challenge (RFC 7296 §2.1).
-	sa.eapChallengeMsgID = hdr.MessageID
-	sa.eapChallengePayload = result.EAPPayload
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -379,19 +378,14 @@ func (s *Server) handleAuthRound1(conn *net.UDPConn, remote *net.UDPAddr, sa *ik
 
 func (s *Server) handleAuthEAP(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeSA, hdr *message.IKEHeader, pl *authPayloads, natt bool) {
 	if len(pl.eapRaw) == 0 {
-		// UE is retransmitting its round1 IKE_AUTH (our EAP challenge was lost).
-		// RFC 7296 §2.1: retransmit the cached response.
-		if hdr.MessageID == sa.eapChallengeMsgID && sa.eapChallengePayload != nil {
-			s.log.Debug("IKE_AUTH EAP: retransmitting EAP challenge", "imsi", sa.imsi, "msg_id", hdr.MessageID, "remote", remote)
-			s.sendEAPResponse(conn, remote, sa, hdr.MessageID, sa.eapChallengePayload, true, natt)
-		} else {
-			s.log.Warn("IKE_AUTH EAP round: no EAP payload",
-				"round", sa.eapRound,
-				"msg_id", hdr.MessageID,
-				"cached_msg_id", sa.eapChallengeMsgID,
-				"cached_payload_len", len(sa.eapChallengePayload),
-				"remote", remote)
-		}
+		// Retransmissions (including a resent round1 request) were answered
+		// from the response cache in handleIKEAuth; this is a new request
+		// without the EAP payload this round needs.
+		s.log.Warn("IKE_AUTH EAP round: no EAP payload",
+			"round", sa.eapRound,
+			"msg_id", hdr.MessageID,
+			"cached_msg_id", sa.authRespMsgID,
+			"remote", remote)
 		return
 	}
 
@@ -412,7 +406,6 @@ func (s *Server) handleAuthEAP(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeSA
 	}
 
 	sa.eapRound++
-	sa.eapChallengePayload = nil // EAP response received; cached challenge no longer needed
 	s.log.Info("IKE_AUTH EAP: round complete",
 		"round", sa.eapRound, "eap_state", result.State,
 		"msk_present", len(result.MSK) == 64, "imsi", sa.imsi, "remote", remote)
