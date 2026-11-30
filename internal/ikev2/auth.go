@@ -56,6 +56,11 @@ const (
 	notifyIKEv2MultipleBearerPDNConnectivity uint16 = 42011
 	// EAP_ONLY_AUTHENTICATION, RFC 5998 §3 (IANA IKEv2 Notify Message Status Type 16417).
 	notifyEAPOnlyAuthentication uint16 = 16417
+	// TS 24.302 §8.1.2.2: PDN_TYPE_IPv4_ONLY_ALLOWED. §7.4.1: when the UE
+	// requested both an IPv4 address and an IPv6 prefix but only an IPv4
+	// address is assigned, the ePDG should add this Notify to the final
+	// IKE_AUTH response. After itskimffs/vectorcore-ePDG commit 60bc78f.
+	notifyPDNTypeIPv4OnlyAllowed uint16 = 41050
 )
 
 // rawPayload implements message.IKEPayload for pre-encoded payload bytes.
@@ -259,6 +264,8 @@ func (s *Server) handleAuthRound1(conn *net.UDPConn, remote *net.UDPAddr, sa *ik
 				sa.cpWantsPrivatePCSCF4 = true
 			case cfgPrivatePCSCF6:
 				sa.cpWantsPrivatePCSCF6 = true
+			case message.INTERNAL_IP6_ADDRESS:
+				sa.cpWantsIP6 = true
 			}
 			if attr.Type == message.INTERNAL_IP4_ADDRESS {
 				sa.cpWantsIP = true
@@ -468,11 +475,13 @@ func (s *Server) handleAuthEAP(conn *net.UDPConn, remote *net.UDPAddr, sa *ikeSA
 				if result.PermanentIdentity != "" {
 					sess.IMSI = result.PermanentIdentity
 				}
-				if result.APNProfile != nil && result.APNProfile.AMBRPresent {
+				if p := result.APNProfile; p != nil && (p.AMBRPresent || p.PDNTypePresent) {
 					sess.APNProfile = &session.APNProfile{
-						APN:          result.APNProfile.APN,
-						AMBRUplink:   uint64(result.APNProfile.AMBRUplink),
-						AMBRDownlink: uint64(result.APNProfile.AMBRDownlink),
+						APN:            p.APN,
+						AMBRUplink:     uint64(p.AMBRUplink),
+						AMBRDownlink:   uint64(p.AMBRDownlink),
+						PDNType:        uint8(p.PDNType),
+						PDNTypePresent: p.PDNTypePresent,
 					}
 				}
 				_ = sess.Transition(session.StateEAPAuthenticated)
@@ -547,9 +556,22 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 				if sess.APNProfile != nil {
 					ambrUL = sess.APNProfile.AMBRUplink
 					ambrDL = sess.APNProfile.AMBRDownlink
+					sa.subPDNType, sa.subPDNTypePresent = sess.APNProfile.PDNType, sess.APNProfile.PDNTypePresent
 				}
 				sess.RUnlock()
 			}
+		}
+
+		// This ePDG sets up IPv4 PDN connections only. Reject before PGW
+		// selection when the subscription does not allow IPv4, or the UE asked
+		// only for a family the subscription does not allow (TS 24.302
+		// §7.4.1.2). After itskimffs/vectorcore-ePDG commit 44cfd81.
+		if !sa.ipv4PDNAllowed() {
+			s.log.Warn("IKE_AUTH final: requested PDN type not allowed by the subscription, PDN_CONNECTION_REJECTION",
+				"imsi", sa.imsi, "apn", sa.apn, "ue_ipv4", sa.cpWantsIP, "ue_ipv6", sa.cpWantsIP6,
+				"subscribed_pdn_type", subscribedPDNTypeName(sa.subPDNType))
+			s.sendAuthNotify(conn, remote, sa, hdr.MessageID, notifyPDNConnectionRejection, natt)
+			return
 		}
 
 		// Resolve PGW-C address per 3GPP TS 29.303 (DNS) or static config.
@@ -760,6 +782,15 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 				appendPrivatePCSCF(cp, pcoData, s.fullCfg.PCO, sa.cpWantsPrivatePCSCF4, sa.cpWantsPrivatePCSCF6)
 			}
 		}
+	}
+
+	// TS 24.302 §7.4.1: the UE requested both an IPv4 address and an IPv6
+	// prefix, but only an IPv4 address is assigned (this ePDG requests PDN
+	// type IPv4 on S2b). Without it some UEs (Samsung A33) tear the tunnel
+	// down right after IKE_AUTH. After itskimffs/vectorcore-ePDG commit 60bc78f.
+	if sa.cpWantsIP && sa.cpWantsIP6 && paa != nil {
+		inner.BuildNotification(message.TypeNone, notifyPDNTypeIPv4OnlyAllowed, nil, nil)
+		s.log.Info("IKE_AUTH final: PDN_TYPE_IPv4_ONLY_ALLOWED", "imsi", sa.imsi, "apn", sa.apn)
 	}
 
 	// Echo MOBIKE_SUPPORTED if the UE negotiated it (RFC 4555 §2.1).

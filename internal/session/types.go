@@ -145,6 +145,9 @@ type APNProfile struct {
 	APN          string
 	AMBRUplink   uint64
 	AMBRDownlink uint64
+	// Subscribed PDN type (TS 29.272 §7.3.62), when the APN-Configuration had one.
+	PDNType        uint8
+	PDNTypePresent bool
 }
 
 type S2BContext struct {

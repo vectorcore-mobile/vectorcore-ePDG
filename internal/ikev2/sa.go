@@ -119,6 +119,11 @@ type ikeSA struct {
 	peerESPSPI  uint32 // UE's inbound ESP SPI from SAi2
 	localESPSPI uint32 // ePDG's inbound ESP SPI for SAr2
 	cpWantsIP   bool   // UE requested INTERNAL_IP4_ADDRESS via CFG_REQUEST
+	cpWantsIP6  bool   // UE requested INTERNAL_IP6_ADDRESS via CFG_REQUEST
+	// Subscribed PDN type of the APN from SWm (TS 29.272 §7.3.62), if the AAA
+	// sent one. After itskimffs/vectorcore-ePDG commit 44cfd81.
+	subPDNType        uint8
+	subPDNTypePresent bool
 
 	// Pending CHILD SA during rekey window (RFC 7296 §2.8): populated after we send
 	// our CREATE_CHILD_SA response, cleared when UE sends DELETE for old or new SPI.

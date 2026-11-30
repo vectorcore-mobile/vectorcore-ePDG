@@ -215,3 +215,22 @@ func TestExchangeEAPRequiresNAI(t *testing.T) {
 		t.Fatalf("ExchangeEAP() with empty NAI: err = %v, want error mentioning NAI", err)
 	}
 }
+
+// PDN-Type in the APN-Configuration (TS 29.272 §7.3.62). From
+// itskimffs/vectorcore-ePDG commit 44cfd81.
+func TestParseAPNProfilePDNType(t *testing.T) {
+	apnCfg := diameter.GroupedAVP(diameter.AVPAPNConfiguration, diameter.Vendor3GPP,
+		diameter.UTF8AVP(diameter.AVPServiceSelection, 0, "ims"),
+		diameter.Uint32AVP(diameter.AVPPDNType, diameter.Vendor3GPP, 2),
+	)
+	profile := parseAPNProfile([]diameter.AVP{apnCfg}, "ims")
+	if profile == nil || !profile.PDNTypePresent || profile.PDNType != 2 {
+		t.Fatalf("profile = %#v, want PDN type 2 present", profile)
+	}
+	apnCfg = diameter.GroupedAVP(diameter.AVPAPNConfiguration, diameter.Vendor3GPP,
+		diameter.UTF8AVP(diameter.AVPServiceSelection, 0, "ims"),
+	)
+	if p := parseAPNProfile([]diameter.AVP{apnCfg}, "ims"); p != nil && p.PDNTypePresent {
+		t.Fatalf("PDN type present without the AVP: %#v", p)
+	}
+}
