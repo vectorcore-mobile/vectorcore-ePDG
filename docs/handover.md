@@ -133,7 +133,7 @@ tshark -i any -f "port 3868 or udp port 2123" -w /tmp/ho.pcapng
   tshark -r /tmp/ho.pcapng -Y "gtpv2.message_type in {32 33}" -T fields \
     -e frame.number -e gtpv2.message_type -e gtpv2.hi -e gtpv2.pdn_addr_and_prefix.ipv4 -e gtpv2.cause
   ```
-- **VoWiFi → VoLTE:** the PGW should send a Delete Bearer Request (99) with Cause 10, answered by a Delete Bearer Response (100) with Cause 16, followed by an STR with Termination-Cause 8:
+- **VoWiFi → VoLTE:** the PGW should send a Delete Bearer Request (99) with Cause 10, answered by a Delete Bearer Response (100) with Cause 16, followed by an STR with Termination-Cause 7 and the User-Name `<IMSI>@<realm>`:
   ```
   tshark -r /tmp/ho.pcapng -Y "gtpv2.message_type in {99 100} || diameter.cmd.code == 275" -T fields \
     -e frame.number -e ip.src -e gtpv2.message_type -e gtpv2.cause -e diameter.Termination-Cause

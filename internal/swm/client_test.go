@@ -59,7 +59,7 @@ func TestNewSTRUsesCommandSTRAndTerminationCause(t *testing.T) {
 	cfg.SWM.OriginRealm = "example"
 	cfg.SWM.DestinationRealm = "aaa.example"
 	c := NewClient(cfg, slog.Default())
-	msg := c.newSTR("session-123", 1)
+	msg := c.newSTR("session-123", "", 1)
 	if msg.CommandCode != diameter.CommandSTR || msg.AppID != config.SWMApplicationID {
 		t.Fatalf("command/app = %d/%d", msg.CommandCode, msg.AppID)
 	}
@@ -107,12 +107,17 @@ func exchangeSTR(t *testing.T, send func(context.Context, *Client) error, staAVP
 	return req, <-done
 }
 
+var testSTRUser = UserIdentity{
+	IMSI: "311435300070599",
+	NAI:  "0311435300070599@nai.epc.mnc435.mcc311.3gppnetwork.org",
+}
+
 func sendLogoutSTR(ctx context.Context, c *Client) error {
-	return c.TerminateSession(ctx, "session-123")
+	return c.TerminateSession(ctx, "session-123", testSTRUser)
 }
 
 func sendHandoverSTR(ctx context.Context, c *Client) error {
-	return c.TerminateSessionHandover(ctx, "session-123")
+	return c.TerminateSessionHandover(ctx, "session-123", testSTRUser)
 }
 
 // TestTerminateSessionCauseOnTheWire checks the Termination-Cause each public
@@ -135,6 +140,9 @@ func TestTerminateSessionCauseOnTheWire(t *testing.T) {
 			}
 			if got, ok := diameter.AVPUint32(req.AVPs, diameter.AVPTerminationCause, 0); !ok || got != tt.want {
 				t.Errorf("Termination-Cause = %d ok=%t, want %d", got, ok, tt.want)
+			}
+			if got := diameter.AVPString(req.AVPs, diameter.AVPUserName, 0); got != "311435300070599@nai.epc.mnc435.mcc311.3gppnetwork.org" {
+				t.Errorf("User-Name = %q, want the permanent name", got)
 			}
 		})
 	}
