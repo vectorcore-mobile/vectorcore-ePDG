@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"log/slog"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +71,58 @@ func TestNewSTRUsesCommandSTRAndTerminationCause(t *testing.T) {
 	}
 	if got := diameter.AVPString(msg.AVPs, diameter.AVPDestinationRealm, 0); got != "aaa.example" {
 		t.Fatalf("Destination-Realm = %q", got)
+	}
+}
+
+// TestTerminateSessionCauseOnTheWire checks the Termination-Cause each public
+// STR path sends: 1 (LOGOUT) normally, 7 (USER_MOVED) on handover. 8 would be
+// SESSION_TIMEOUT.
+func TestTerminateSessionCauseOnTheWire(t *testing.T) {
+	tests := []struct {
+		name string
+		send func(*Client, context.Context) error
+		want uint32
+	}{
+		{"logout", func(c *Client, ctx context.Context) error { return c.TerminateSession(ctx, "session-123") }, 1},
+		{"handover", func(c *Client, ctx context.Context) error { return c.TerminateSessionHandover(ctx, "session-123") }, 7},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewClient(*config.Default(), slog.Default())
+			local, peer := net.Pipe()
+			defer local.Close()
+			defer peer.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			_ = peer.SetDeadline(deadline)
+			_ = local.SetDeadline(deadline)
+			c.conn = local
+			go c.readLoop(local, make(chan error, 1))
+
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- tt.send(c, ctx) }()
+
+			req, err := diameter.DecodeMessage(peer)
+			if err != nil {
+				t.Fatalf("read STR: %v", err)
+			}
+			if req.CommandCode != diameter.CommandSTR || !req.IsRequest() {
+				t.Fatalf("command = %d request=%t, want STR", req.CommandCode, req.IsRequest())
+			}
+			if got, ok := diameter.AVPUint32(req.AVPs, diameter.AVPTerminationCause, 0); !ok || got != tt.want {
+				t.Errorf("Termination-Cause = %d ok=%t, want %d", got, ok, tt.want)
+			}
+			sta := c.newAnswer(req, []diameter.AVP{
+				diameter.Uint32AVP(diameter.AVPResultCode, 0, diameterSuccess),
+			})
+			if _, err := peer.Write(sta.Encode()); err != nil {
+				t.Fatalf("write STA: %v", err)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("send: %v", err)
+			}
+		})
 	}
 }
 

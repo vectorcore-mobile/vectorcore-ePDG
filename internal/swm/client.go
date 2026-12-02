@@ -406,14 +406,20 @@ func (c *Client) watchdogLoop(conn net.Conn) {
 	}
 }
 
+// Termination-Cause values (IANA AAA Parameters, Termination-Cause AVP Values).
+const (
+	terminationCauseLogout    uint32 = 1 // DIAMETER_LOGOUT
+	terminationCauseUserMoved uint32 = 7 // DIAMETER_USER_MOVED
+)
+
 // TerminateSession sends STR with Termination-Cause = DIAMETER_LOGOUT (1).
 func (c *Client) TerminateSession(ctx context.Context, sessionID string) error {
-	return c.terminateSessionWithCause(ctx, sessionID, 1)
+	return c.terminateSessionWithCause(ctx, sessionID, terminationCauseLogout)
 }
 
-// TerminateSessionHandover sends STR with Termination-Cause = DIAMETER_USER_MOVED (8).
+// TerminateSessionHandover sends STR with Termination-Cause = DIAMETER_USER_MOVED (7).
 func (c *Client) TerminateSessionHandover(ctx context.Context, sessionID string) error {
-	return c.terminateSessionWithCause(ctx, sessionID, 8)
+	return c.terminateSessionWithCause(ctx, sessionID, terminationCauseUserMoved)
 }
 
 func (c *Client) terminateSessionWithCause(ctx context.Context, sessionID string, cause uint32) error {
