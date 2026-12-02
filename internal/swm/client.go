@@ -428,10 +428,21 @@ func (c *Client) terminateSessionWithCause(ctx context.Context, sessionID string
 	}
 	msg := c.newSTR(sessionID, cause)
 	c.log.Info("SWm STR sent", "session_id", sessionID, "cause", cause)
-	_, err := c.sendRequest(ctx, msg)
+	sta, err := c.sendRequest(ctx, msg)
 	if err != nil {
 		return fmt.Errorf("SWm STR: %w", err)
 	}
+	rc, ok := diameter.AVPUint32(sta.AVPs, diameter.AVPResultCode, 0)
+	if !ok {
+		rc, ok = diameter.ExperimentalResultCode(sta.AVPs)
+	}
+	if !ok {
+		return fmt.Errorf("SWm STA: no result code, session_id=%s", sessionID)
+	}
+	if rc != diameterSuccess && rc != diameterLimitedSuccess {
+		return fmt.Errorf("SWm STA: result code %d, session_id=%s", rc, sessionID)
+	}
+	c.log.Info("SWm STA received", "session_id", sessionID, "diameter_result_code", rc)
 	return nil
 }
 
