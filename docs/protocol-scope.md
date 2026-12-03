@@ -26,7 +26,7 @@ VectorCore ePDG is a production-grade ePDG implemented as a single self-containe
 - PCO/APCO: DNS and P-CSCF IPv4 (RFC 7651 attr 20)/IPv6 (RFC 7651 attr 21) decoded from S2b and delivered to the UE via IKEv2 CFG_REPLY
 - Full session lifecycle: IKE SA delete, CHILD SA delete, DPD, PGW-initiated delete, reauthentication
 - **Bidirectional VoWiFi ↔ VoLTE handover** (see `docs/handover.md`):
-  - VoWiFi→VoLTE: detects PGW Cause=10 on Delete Bearer; releases the UE's IKE SA (IKE Delete, XFRM removed) and sends SWm STR with Termination-Cause=8 (DIAMETER_USER_MOVED)
+  - VoWiFi→VoLTE: detects PGW Cause=10 on Delete Bearer; releases the UE's IKE SA (IKE Delete, XFRM removed) and sends SWm STR with Termination-Cause=7 (DIAMETER_USER_MOVED)
   - VoLTE→VoWiFi: detects non-zero INTERNAL_IP4_ADDRESS in IKE_AUTH CFG_REQUEST; sets Handover Indication (HI) bit in S2b Create Session Indication IE for PDN session continuity
 
 ## Known Limitations

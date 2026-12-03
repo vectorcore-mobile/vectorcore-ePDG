@@ -19,7 +19,7 @@ When a UE moves to LTE, the PGW moves the PDN connection to the 3GPP side and re
    - removes the CHILD SA's XFRM states and policies. This runs before the session is removed, because the policy selectors are rebuilt from the session's PAA;
    - removes the IKE SA.
 3. **Removes GTP-U and the session.** No Delete Session Request is sent back to the PGW: it has already released the connection.
-4. **Ends the SWm session** with STR `Termination-Cause = 8 (DIAMETER_USER_MOVED)` for a handover, `1 (DIAMETER_LOGOUT)` otherwise. On the Delete Bearer path the STR is sent in the background, so the Delete Bearer Response is not held up by the AAA.
+4. **Ends the SWm session** with STR `Termination-Cause = 7 (DIAMETER_USER_MOVED)` for a handover, `1 (DIAMETER_LOGOUT)` otherwise. On the Delete Bearer path the STR is sent in the background, so the Delete Bearer Response is not held up by the AAA.
 
 The tunnel release follows itskimffs/vectorcore-ePDG commit [2ebeabc](https://github.com/itskimffs/vectorcore-ePDG/commit/2ebeabc), extended here to the handover case. Before, a handover left the IKE SA up until the UE or DPD removed it, and that later teardown could not find the PAA. It left the UE's `/32` XFRM policies in the kernel, so the next handover back to Wi-Fi with the same address failed with `EEXIST` when installing its policies.
 
@@ -30,7 +30,7 @@ PGW  →  ePDG  Delete Bearer Request (EBI=5, Cause=10)
 ePDG →  UE    INFORMATIONAL request: Delete (IKE SA)       [unless a request is outstanding]
               [XFRM SA + policies removed, IKE SA removed, GTP-U removed, session removed]
 ePDG →  PGW   Delete Bearer Response (Cause=16 Request Accepted)
-ePDG →  AAA   STR (Termination-Cause=8 DIAMETER_USER_MOVED)
+ePDG →  AAA   STR (Termination-Cause=7 DIAMETER_USER_MOVED)
 ```
 
 ### Log indicators
@@ -42,7 +42,7 @@ ePDG →  AAA   STR (Termination-Cause=8 DIAMETER_USER_MOVED)
 "IKE SA torn down": reason="pgw_delete_default_bearer_handover"
 "session cleaned up": reason="pgw_delete_default_bearer_handover"
 "PGW Delete Bearer Request handled": ebis=[5], cause=16
-"SWm STR sent": cause=8
+"SWm STR sent": cause=7
 ```
 
 With a request of ours outstanding:
@@ -113,9 +113,9 @@ Before commit `79a99a3` the ePDG sent `0x02` in the third value octet (octet 7 b
 | UE sends IKE DELETE | 1 (LOGOUT) |
 | DPD timeout (silent disconnect) | 1 (LOGOUT) |
 | New attach without handover replaces an existing session (implicit detach) | 1 (LOGOUT) |
-| PGW Delete Bearer (default bearer), VoWiFi→VoLTE handover | 8 (USER_MOVED) |
+| PGW Delete Bearer (default bearer), VoWiFi→VoLTE handover | 7 (USER_MOVED) |
 | PGW Delete Bearer (default bearer), network-side release | 1 (LOGOUT) |
-| PGW Delete Session Request with HI | 8 (USER_MOVED) |
+| PGW Delete Session Request with HI | 7 (USER_MOVED) |
 | PGW Delete Session Request without HI | 1 (LOGOUT) |
 
 ---
@@ -133,7 +133,7 @@ tshark -i any -f "port 3868 or udp port 2123" -w /tmp/ho.pcapng
   tshark -r /tmp/ho.pcapng -Y "gtpv2.message_type in {32 33}" -T fields \
     -e frame.number -e gtpv2.message_type -e gtpv2.hi -e gtpv2.pdn_addr_and_prefix.ipv4 -e gtpv2.cause
   ```
-- **VoWiFi → VoLTE:** the PGW should send a Delete Bearer Request (99) with Cause 10, answered by a Delete Bearer Response (100) with Cause 16, followed by an STR with Termination-Cause 8:
+- **VoWiFi → VoLTE:** the PGW should send a Delete Bearer Request (99) with Cause 10, answered by a Delete Bearer Response (100) with Cause 16, followed by an STR with Termination-Cause 7 and the User-Name `<IMSI>@<realm>`:
   ```
   tshark -r /tmp/ho.pcapng -Y "gtpv2.message_type in {99 100} || diameter.cmd.code == 275" -T fields \
     -e frame.number -e ip.src -e gtpv2.message_type -e gtpv2.cause -e diameter.Termination-Cause

@@ -406,30 +406,54 @@ func (c *Client) watchdogLoop(conn net.Conn) {
 	}
 }
 
+// Termination-Cause values (IANA AAA Parameters, Termination-Cause AVP Values).
+const (
+	terminationCauseLogout    uint32 = 1 // DIAMETER_LOGOUT
+	terminationCauseUserMoved uint32 = 7 // DIAMETER_USER_MOVED
+)
+
 // TerminateSession sends STR with Termination-Cause = DIAMETER_LOGOUT (1).
-func (c *Client) TerminateSession(ctx context.Context, sessionID string) error {
-	return c.terminateSessionWithCause(ctx, sessionID, 1)
+func (c *Client) TerminateSession(ctx context.Context, sessionID string, user UserIdentity) error {
+	return c.terminateSessionWithCause(ctx, sessionID, user, terminationCauseLogout)
 }
 
-// TerminateSessionHandover sends STR with Termination-Cause = DIAMETER_USER_MOVED (8).
-func (c *Client) TerminateSessionHandover(ctx context.Context, sessionID string) error {
-	return c.terminateSessionWithCause(ctx, sessionID, 8)
+// TerminateSessionHandover sends STR with Termination-Cause = DIAMETER_USER_MOVED (7).
+func (c *Client) TerminateSessionHandover(ctx context.Context, sessionID string, user UserIdentity) error {
+	return c.terminateSessionWithCause(ctx, sessionID, user, terminationCauseUserMoved)
 }
 
-func (c *Client) terminateSessionWithCause(ctx context.Context, sessionID string, cause uint32) error {
+func (c *Client) terminateSessionWithCause(ctx context.Context, sessionID string, user UserIdentity, cause uint32) error {
 	if err := c.waitOpen(ctx); err != nil {
 		return fmt.Errorf("SWm STR: peer not open: %w", err)
 	}
-	msg := c.newSTR(sessionID, cause)
-	c.log.Info("SWm STR sent", "session_id", sessionID, "cause", cause)
-	_, err := c.sendRequest(ctx, msg)
+	userName := permanentUserName(user, c.cfg.EPDG)
+	switch {
+	case userName == "":
+		c.log.Warn("SWm STR: IMSI unknown, sent without User-Name", "session_id", sessionID)
+	case !strings.Contains(userName, "@"):
+		c.log.Warn("SWm STR: home realm unknown, User-Name is the IMSI alone", "session_id", sessionID, "user_name", userName)
+	}
+	msg := c.newSTR(sessionID, userName, cause)
+	c.log.Info("SWm STR sent", "session_id", sessionID, "user_name", userName, "cause", cause)
+	sta, err := c.sendRequest(ctx, msg)
 	if err != nil {
 		return fmt.Errorf("SWm STR: %w", err)
 	}
+	rc, ok := diameter.AVPUint32(sta.AVPs, diameter.AVPResultCode, 0)
+	if !ok {
+		rc, ok = diameter.ExperimentalResultCode(sta.AVPs)
+	}
+	if !ok {
+		return fmt.Errorf("SWm STA: no result code, session_id=%s", sessionID)
+	}
+	if rc != diameterSuccess && rc != diameterLimitedSuccess {
+		return fmt.Errorf("SWm STA: result code %d, session_id=%s", rc, sessionID)
+	}
+	c.log.Info("SWm STA received", "session_id", sessionID, "diameter_result_code", rc)
 	return nil
 }
 
-func (c *Client) newSTR(sessionID string, cause uint32) diameter.Message {
+func (c *Client) newSTR(sessionID, userName string, cause uint32) diameter.Message {
 	avps := []diameter.AVP{
 		diameter.UTF8AVP(diameter.AVPSessionID, 0, sessionID),
 		diameter.Uint32AVP(diameter.AVPAuthApplicationID, 0, config.SWMApplicationID),
@@ -437,6 +461,9 @@ func (c *Client) newSTR(sessionID string, cause uint32) diameter.Message {
 		diameter.UTF8AVP(diameter.AVPOriginRealm, 0, c.cfg.SWM.OriginRealm),
 		diameter.UTF8AVP(diameter.AVPDestinationRealm, 0, c.cfg.SWM.DestinationRealm),
 		diameter.Uint32AVP(diameter.AVPTerminationCause, 0, cause),
+	}
+	if userName != "" {
+		avps = append(avps, diameter.UTF8AVP(diameter.AVPUserName, 0, userName))
 	}
 	if c.cfg.SWM.DestinationHost != "" {
 		avps = append(avps, diameter.UTF8AVP(diameter.AVPDestinationHost, 0, c.cfg.SWM.DestinationHost))

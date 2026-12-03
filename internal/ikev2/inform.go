@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"vectorcore-epdg/internal/session"
+	"vectorcore-epdg/internal/swm"
 	"vectorcore-epdg/internal/xfrm"
 
 	"github.com/free5gc/ike/message"
@@ -230,10 +231,14 @@ func (s *Server) fullTeardown(sa *ikeSA, reason string) {
 	}
 
 	handoverComplete := false
+	swmUser := swm.UserIdentity{IMSI: sa.imsi, NAI: sa.nai}
 	if s.sessions != nil && sa.sessionID != "" {
 		if sess := s.sessions.Get(sa.sessionID); sess != nil {
 			sess.Lock()
 			handoverComplete = sess.HandoverComplete
+			if swmUser.IMSI == "" {
+				swmUser.IMSI = sess.IMSI
+			}
 			_ = sess.Transition(session.StateCleaningUp)
 			hasS2B := sess.S2B != nil
 			var s2bCtx session.S2BContext
@@ -277,9 +282,9 @@ func (s *Server) fullTeardown(sa *ikeSA, reason string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		var err error
 		if handoverComplete {
-			err = s.swm.TerminateSessionHandover(ctx, sa.swmSessionID)
+			err = s.swm.TerminateSessionHandover(ctx, sa.swmSessionID, swmUser)
 		} else {
-			err = s.swm.TerminateSession(ctx, sa.swmSessionID)
+			err = s.swm.TerminateSession(ctx, sa.swmSessionID, swmUser)
 		}
 		if err != nil {
 			s.log.Warn("fullTeardown: SWm STR failed", "err", err, "imsi", sa.imsi)

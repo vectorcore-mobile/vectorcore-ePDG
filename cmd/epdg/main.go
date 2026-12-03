@@ -281,12 +281,15 @@ func releaseByNetwork(ctx context.Context, sess *session.Session, swmSessionID s
 	}
 	cleanupSession(sess, gtpuManager, s2bClient, log, cleanupReason, false)
 	if swmClient != nil && swmSessionID != "" {
+		sess.RLock()
+		user := swm.UserIdentity{IMSI: sess.IMSI, NAI: sess.NAI}
+		sess.RUnlock()
 		strCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		var err error
 		if isHandover {
-			err = swmClient.TerminateSessionHandover(strCtx, swmSessionID)
+			err = swmClient.TerminateSessionHandover(strCtx, swmSessionID, user)
 		} else {
-			err = swmClient.TerminateSession(strCtx, swmSessionID)
+			err = swmClient.TerminateSession(strCtx, swmSessionID, user)
 		}
 		cancel()
 		if err != nil {
@@ -433,6 +436,7 @@ func handlePGWDeleteBearer(ctx context.Context, manager *session.Manager, gtpuMa
 	}
 	imsi := sess.IMSI
 	swmSessionID := sess.SWMSessionID
+	swmUser := swm.UserIdentity{IMSI: sess.IMSI, NAI: sess.NAI}
 	sess.RUnlock()
 
 	// PGW may send Cause=Reactivation Requested (handover) on a dedicated bearer
@@ -474,19 +478,19 @@ func handlePGWDeleteBearer(ctx context.Context, manager *session.Manager, gtpuMa
 			// End the SWm session (USER_MOVED on handover). Not waited for, so
 			// the Delete Bearer Response is not held up by the AAA.
 			if swmClient != nil && swmSessionID != "" {
-				go func(id string, sessID string, handover bool) {
+				go func(id string, sessID string, user swm.UserIdentity, handover bool) {
 					strCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 					defer cancel()
 					var err error
 					if handover {
-						err = swmClient.TerminateSessionHandover(strCtx, id)
+						err = swmClient.TerminateSessionHandover(strCtx, id, user)
 					} else {
-						err = swmClient.TerminateSession(strCtx, id)
+						err = swmClient.TerminateSession(strCtx, id, user)
 					}
 					if err != nil {
 						log.Warn("PGW Delete Bearer: SWm STR failed", "err", err, "session_id", sessID)
 					}
-				}(swmSessionID, sess.ID, handoverComplete)
+				}(swmSessionID, sess.ID, swmUser, handoverComplete)
 			}
 			return s2b.DeleteBearerResult{Cause: 16, PGWControlTEID: pgwControlTEID}
 		}

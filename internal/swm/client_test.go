@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"log/slog"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -58,7 +59,7 @@ func TestNewSTRUsesCommandSTRAndTerminationCause(t *testing.T) {
 	cfg.SWM.OriginRealm = "example"
 	cfg.SWM.DestinationRealm = "aaa.example"
 	c := NewClient(cfg, slog.Default())
-	msg := c.newSTR("session-123", 1)
+	msg := c.newSTR("session-123", "", 1)
 	if msg.CommandCode != diameter.CommandSTR || msg.AppID != config.SWMApplicationID {
 		t.Fatalf("command/app = %d/%d", msg.CommandCode, msg.AppID)
 	}
@@ -70,6 +71,121 @@ func TestNewSTRUsesCommandSTRAndTerminationCause(t *testing.T) {
 	}
 	if got := diameter.AVPString(msg.AVPs, diameter.AVPDestinationRealm, 0); got != "aaa.example" {
 		t.Fatalf("Destination-Realm = %q", got)
+	}
+}
+
+// exchangeSTR runs send against a fake AAA that answers with staAVPs. It
+// returns the STR the AAA received and the error send returned.
+func exchangeSTR(t *testing.T, send func(context.Context, *Client) error, staAVPs ...diameter.AVP) (diameter.Message, error) {
+	t.Helper()
+	c := NewClient(*config.Default(), slog.Default())
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	_ = peer.SetDeadline(deadline)
+	_ = local.SetDeadline(deadline)
+	c.conn = local
+	go c.readLoop(local, make(chan error, 1))
+
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- send(ctx, c) }()
+
+	req, err := diameter.DecodeMessage(peer)
+	if err != nil {
+		t.Fatalf("read STR: %v", err)
+	}
+	if req.CommandCode != diameter.CommandSTR || !req.IsRequest() {
+		t.Fatalf("command = %d request=%t, want STR", req.CommandCode, req.IsRequest())
+	}
+	sta := c.newAnswer(req, staAVPs)
+	if _, err := peer.Write(sta.Encode()); err != nil {
+		t.Fatalf("write STA: %v", err)
+	}
+	return req, <-done
+}
+
+var testSTRUser = UserIdentity{
+	IMSI: "311435300070599",
+	NAI:  "0311435300070599@nai.epc.mnc435.mcc311.3gppnetwork.org",
+}
+
+func sendLogoutSTR(ctx context.Context, c *Client) error {
+	return c.TerminateSession(ctx, "session-123", testSTRUser)
+}
+
+func sendHandoverSTR(ctx context.Context, c *Client) error {
+	return c.TerminateSessionHandover(ctx, "session-123", testSTRUser)
+}
+
+// TestTerminateSessionCauseOnTheWire checks the Termination-Cause each public
+// STR path sends: 1 (LOGOUT) normally, 7 (USER_MOVED) on handover. 8 would be
+// SESSION_TIMEOUT.
+func TestTerminateSessionCauseOnTheWire(t *testing.T) {
+	tests := []struct {
+		name string
+		send func(context.Context, *Client) error
+		want uint32
+	}{
+		{"logout", sendLogoutSTR, 1},
+		{"handover", sendHandoverSTR, 7},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := exchangeSTR(t, tt.send, diameter.Uint32AVP(diameter.AVPResultCode, 0, diameterSuccess))
+			if err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			if got, ok := diameter.AVPUint32(req.AVPs, diameter.AVPTerminationCause, 0); !ok || got != tt.want {
+				t.Errorf("Termination-Cause = %d ok=%t, want %d", got, ok, tt.want)
+			}
+			if got := diameter.AVPString(req.AVPs, diameter.AVPUserName, 0); got != "311435300070599@nai.epc.mnc435.mcc311.3gppnetwork.org" {
+				t.Errorf("User-Name = %q, want the permanent name", got)
+			}
+		})
+	}
+}
+
+// TestTerminateSessionChecksSTAResult: an STA that is not a success is
+// returned as an error naming the result code and the session.
+func TestTerminateSessionChecksSTAResult(t *testing.T) {
+	resultCode := func(rc uint32) []diameter.AVP {
+		return []diameter.AVP{diameter.Uint32AVP(diameter.AVPResultCode, 0, rc)}
+	}
+	experimental := func(rc uint32) []diameter.AVP {
+		return []diameter.AVP{diameter.GroupedAVP(diameter.AVPExperimentalResult, 0,
+			diameter.Uint32AVP(diameter.AVPVendorID, 0, diameter.Vendor3GPP),
+			diameter.Uint32AVP(diameter.AVPExperimentalResultCode, 0, rc))}
+	}
+	tests := []struct {
+		name    string
+		sta     []diameter.AVP
+		wantErr string // "" = success
+	}{
+		{"success", resultCode(2001), ""},
+		{"limited success", resultCode(2002), ""},
+		{"unknown session", resultCode(5002), "5002"},
+		{"redirect", resultCode(3006), "3006"},
+		{"experimental result", experimental(5001), "5001"},
+		{"no result code", nil, "no result code"},
+	}
+	for _, tt := range tests {
+		for path, send := range map[string]func(context.Context, *Client) error{"logout": sendLogoutSTR, "handover": sendHandoverSTR} {
+			t.Run(tt.name+"/"+path, func(t *testing.T) {
+				_, err := exchangeSTR(t, send, tt.sta...)
+				if tt.wantErr == "" {
+					if err != nil {
+						t.Fatalf("err = %v, want nil", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "session-123") {
+					t.Fatalf("err = %v, want it to name %q and the session", err, tt.wantErr)
+				}
+			})
+		}
 	}
 }
 
